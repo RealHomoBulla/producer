@@ -87,3 +87,11 @@ The old manual rules still hold when no Guardian is running:
   old seat stops dispatching and ends its turn; the Guardian closes it only after the successor confirmed its brief.
 - The successor appends the old `## Previous generation` to `WORKLOG.md`, demotes the inherited NOW to `## Previous
   generation`, writes a fresh NOW, restarts the drainer from its own shell.
+
+## 5. Night mode and load modes
+
+`python tools/load_mode.py day|night|quiet|full|release|status` rewrites only `[limits] max_load` from `[load_modes]`;
+`quiet` (the owner wants the machine back) and `full` hold against timer calls until `release`. At night: heavy and mass
+work, no chat messages to the owner, one morning summary. `python tools/day_batch.py cut|release|verify` runs the optional
+rhythm «a strong seat cuts many small briefs → cheap seats build → the strong seat verifies» (`[day_batch]`). Leads and
+their cadence: [LEAD_SCHEDULE](LEAD_SCHEDULE.md). Rotation details: [ROTATION](ROTATION.md).

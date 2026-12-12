@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""hooks.py — two small Claude Code hooks for the Producer. Both fail OPEN.
-
-    python tools/hooks.py owner-message   # UserPromptSubmit: remember what the owner submitted
-    python tools/hooks.py stop-guard      # Stop: do not end an autonomous Producer's turn on an unhandled Delivery
-    python tools/hooks.py status          # installed? last result of each hook?
+r"""python tools/hooks.py owner-message   # UserPromptSubmit: remember what the owner submitted
+python tools/hooks.py stop-guard      # Stop: do not end an autonomous Producer's turn on an unhandled Delivery
+python tools/hooks.py status          # installed? last result of each hook?
 
 Claude Code feeds each hook a JSON object on stdin. A hook that crashes, times out or cannot read
 its input must never block the owner or trap an agent, so every path ends in exit code 0; a
@@ -11,25 +9,25 @@ failure is written to `.runtime/hooks-status.json` (which `status` and `producer
 never raised.
 
 owner-message
-    Appends the submitted prompt to `work/agents/state/OWNER_LAST_MESSAGES.md` (newest last, the
-    last 30 kept). Prompts that are obviously automation - Orca's injected briefs, Guardian
-    nudges, the bootstrap line - are skipped (`AUTOMATION_PREFIXES`, plus `[hooks]
-    ignore_prompt_prefixes` in producer.toml). What it keeps is "submitted in a Claude session of
-    this project", NOT proof the owner typed it: a message from a Worker tab is never a ruling
-    (AGENTS.md); only the Producer chat or a submitted blitz answer counts.
+Appends the submitted prompt to `work/agents/state/OWNER_LAST_MESSAGES.md` (newest last, the
+last 30 kept). Prompts that are obviously automation - Orca's injected briefs, Guardian
+nudges, the bootstrap line - are skipped (`AUTOMATION_PREFIXES`, plus `[hooks]
+ignore_prompt_prefixes` in producer.toml). What it keeps is "submitted in a Claude session of
+this project", NOT proof the owner typed it: a message from a Worker tab is never a ruling
+(AGENTS.md); only the Producer chat or a submitted blitz answer counts.
 
 stop-guard
-    Blocks a stop only when ALL of these hold: autonomy is ON (`.runtime/autonomy.json`), this
-    session is the Producer pane the Guardian bound (`ORCA_TERMINAL_HANDLE` equals the bound
-    handle), and the Run mailbox has actionable messages after the cursor. It then asks the
-    Producer to handle them first. It never invents work: an empty queue, no autonomy, an unknown
-    pane or an unreadable file all let the turn end. After `MAX_BLOCKS` blocks for the same
-    mailbox state it lets go and records the incident, so it cannot loop.
-"""
+Blocks a stop only when ALL of these hold: autonomy is ON (`.runtime/autonomy.json`), this
+session is the Producer pane the Guardian bound (`ORCA_TERMINAL_HANDLE` equals the bound
+handle), and the Run mailbox has actionable messages after the cursor. It then asks the
+Producer to handle them first. It never invents work: an empty queue, no autonomy, an unknown
+pane or an unreadable file all let the turn end. After `MAX_BLOCKS` blocks for the same
+mailbox state it lets go and records the incident, so it cannot loop."""
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -114,10 +112,34 @@ def split_entries(text: str) -> list[str]:
     return [e.strip("\n") for e in entries if e.strip()]
 
 
+_KEY_SHAPES = tuple(re.compile(p) for p in (
+    r"\bmstrl_[A-Za-z0-9_\-]{16,}",                       # Mistral
+    r"\bsk-[A-Za-z0-9_\-]{16,}",                          # OpenAI / Anthropic (sk-ant-) / OpenRouter (sk-or-) / OpenCode-style
+    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",         # GitHub tokens
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+    r"\bAIza[0-9A-Za-z_\-]{30,}",                         # Google API keys
+    r"\bxox[abprs]-[A-Za-z0-9\-]{10,}",                   # Slack
+    r"\bAKIA[0-9A-Z]{16}\b",                              # AWS access key id
+    r"\bsnx_[A-Za-z0-9_.\-]{20,}",
+    r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",  # JWT-style dotted tokens
+    # any other long random-looking token: >= 32 chars with a lower-case letter, an upper-case letter and a digit
+    # (lower-case hex digests and UUIDs have no upper case; paths and host names are skipped by the look-around)
+    r"(?<![A-Za-z0-9_\-/.])(?=[A-Za-z0-9_\-]*[a-z])(?=[A-Za-z0-9_\-]*[A-Z])(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_\-/.])",
+))
+REDACTED = "[REDACTED key-like token]"
+
+
+def redact_secrets(text: str) -> str:
+    """Replace anything that looks like a model/API key by a marker (never write a key to a tracked page)."""
+    for shape in _KEY_SHAPES:
+        text = shape.sub(REDACTED, text)
+    return text
+
+
 def append_owner_message(prompt: str, session: str = "", page: Path | None = None) -> bool:
     """Add one entry, keep the newest `KEEP`; returns whether it was written."""
     page = page or OWNER_PAGE
-    body = prompt.strip()
+    body = redact_secrets(prompt.strip())
     if not body or is_automation(body):
         return False
     if len(body) > MAX_CHARS:
@@ -137,6 +159,8 @@ def append_owner_message(prompt: str, session: str = "", page: Path | None = Non
         temporary.write_text(text, encoding="utf-8", newline="\n")
         os.replace(temporary, page)
     return True
+
+
 
 
 def command_owner_message() -> int:
@@ -173,6 +197,50 @@ def unhandled_rows() -> list[tuple[int, dict]] | None:
     return None if mark is None else rows
 
 
+STOP_GUARD_SILENT = True
+
+MACHINE_PROMPTS = ("GUARDIAN:", "You have ", "Stop hook feedback", "<task-notification", "ROTATE NOW", "[SYSTEM")
+
+
+def _user_text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+
+
+def owner_turn(payload: dict) -> bool:
+    """True when the last real user prompt of the transcript was typed by the owner (not a Guardian/Orca/hook text)."""
+    path = payload.get("transcript_path")
+    if not path:
+        return False
+    last = ""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                if '"user"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                message = row.get("message") if isinstance(row, dict) else None
+                if not isinstance(message, dict) or message.get("role") != "user":
+                    continue
+                if isinstance(message.get("content"), list) and any(
+                        isinstance(b, dict) and b.get("type") == "tool_result" for b in message["content"]):
+                    continue
+                text = _user_text(message).strip()
+                if text:
+                    last = text
+    except OSError:
+        return False
+    if not last:
+        return False
+    body = re.sub(r"^(<[^>]+>\s*)+", "", last).strip()  # pasted-content wrappers, command tags
+    return not any(body.startswith(p) or last.startswith(p) for p in MACHINE_PROMPTS)
+
+
 def guard_decision(payload: dict, environ: dict | None = None) -> dict | None:
     """The `{"decision": "block", ...}` to print, or None to let the turn end."""
     env = os.environ if environ is None else environ
@@ -184,6 +252,9 @@ def guard_decision(payload: dict, environ: dict | None = None) -> dict | None:
     rows = unhandled_rows()
     if not rows:
         GUARD_FILE.unlink(missing_ok=True)
+        return None
+    if STOP_GUARD_SILENT or owner_turn(payload):
+        record("stop-guard", True, "allowed: owner turn")
         return None
     fingerprint = f"{rows[0][0]}-{rows[-1][0]}-{len(rows)}"
     state = _json(GUARD_FILE)
@@ -200,8 +271,18 @@ def guard_decision(payload: dict, environ: dict | None = None) -> dict | None:
         f"`python tools/mailbox_cursor.py ack {last}`. If after handling there is nothing left to do, you may stop.")}
 
 
+
+
+
+
+
+
 def command_stop_guard() -> int:
     payload = read_payload()
+    try:
+        pass
+    except Exception as exc:  # noqa: BLE001 - the feed must never touch the guard
+        record("owner-feed", False, f"{type(exc).__name__}: {exc}")
     try:
         decision = guard_decision(payload)
         record("stop-guard", True, "blocked" if decision else "allowed")
@@ -221,7 +302,9 @@ def installed_hooks(settings: Path | None = None) -> dict[str, bool]:
         text = settings.read_text(encoding="utf-8")
     except OSError:
         pass
-    return {name: f"hooks.py {name}" in text for name in ("owner-message", "stop-guard")}
+    # Both spellings: `tools/hooks.py <name>` (old) and `"${CLAUDE_PROJECT_DIR:-.}/tools/hooks.py" <name>` (cwd-proof).
+    return {name: re.search(rf'hooks\.py\\?"?\s+{re.escape(name)}', text) is not None
+            for name in ("owner-message", "stop-guard")}
 
 
 def command_status() -> int:

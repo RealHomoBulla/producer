@@ -27,6 +27,8 @@ TEXT: dict[str, dict[str, str]] = {
         "unanswered.closed_columns": "| # | вопрос | как закрыт | почему |",
         "unanswered.answered": "отвечен",
         "unanswered.stale": "неактуален",
+        "unanswered.gate_false_positive": "Ложное срабатывание гейта: {reason}",
+        "unanswered.stale_inferred": "неактуален (выведено, его слов нет)",
         "unanswered.no_reason": "причина не указана",
         "unanswered.gate_unchecked": "источник(и) не удалось проверить",
         "gate.found": ("FOUND: найдено {count} прямых рулинг(ов) владельца по запросу '{query}'. "
@@ -62,6 +64,8 @@ TEXT: dict[str, dict[str, str]] = {
         "unanswered.closed_columns": "| # | question | how closed | why |",
         "unanswered.answered": "answered",
         "unanswered.stale": "no longer relevant",
+        "unanswered.gate_false_positive": "Gate false positive: {reason}",
+        "unanswered.stale_inferred": "no longer relevant (inferred)",
         "unanswered.no_reason": "no reason given",
         "unanswered.gate_unchecked": "source(s) could not be checked",
         "gate.found": ("FOUND: {count} direct owner ruling(s) for '{query}'. Sending the owner this "

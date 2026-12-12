@@ -1,27 +1,5 @@
 #!/usr/bin/env python3
-"""blitz.py — the paperwork of an owner decision blitz: open the next queue, cross-check the last one.
-
-A blitz is a session in its own Worker tab where the owner answers decision questions one at a time
-(`work/agents/orca/OWNER_SHORTHANDS.md` «блиц»). Two files carry it:
-
-  work/agents/registers/BLITZ<N>_READY.md    the questions waiting (the Producer writes them as they appear)
-  work/agents/registers/BLITZ<N>_ACTIVE.md   the blitz Worker's record: `## Qn — asked <UTC> (<title>)` and
-                                             `Answer (<UTC>): «<his words>»`, closed by a closure section
-
-An answer that is not carried into TODO / OPEN / the brief is lost silently, which is exactly what this
-tool exists to prevent.
-
-    python tools/blitz.py status                  # open questions per READY file, and the active blitz
-    python tools/blitz.py crosscheck [--blitz N]  # each answered Q of blitz N (default: the latest
-                                                  # before the newest READY) -> done / queued / MISSING; exit 1 on MISSING
-    python tools/blitz.py new                     # create BLITZ<next>_READY.md from the template and write
-                                                  # the «Сверка прошлых блицев» table into it
-
-How an answer is traced: the Q is looked for in `TODO.md`, `OPEN.md` and the brief by an explicit reference
-(`BLITZ3-Q2`, `blitz 3 Q2`, `B3Q2`) or by its full title. Found in an OPEN row/section that is ruled, or in the
-brief, or in a closed TODO row = **done**; in an open TODO row = **queued**; nowhere = **MISSING**. A question
-asked but not yet answered is **unanswered** and is carried into the next READY file by hand.
-"""
+r"""blitz.py — the paperwork of an owner decision blitz: open the next queue, cross-check the last one."""
 from __future__ import annotations
 
 import argparse
@@ -38,7 +16,10 @@ READY_RE = re.compile(r"^BLITZ(\d+)_READY(?:_[^/]*)?\.md$")
 ACTIVE_RE = re.compile(r"^BLITZ(\d+)_ACTIVE\.md$")
 QUESTION_RE = re.compile(r"^#{2,3}\s*Q(\d+)\b(.*)$")
 ANSWER_RE = re.compile(r"^\s*(?:\*\*)?(?:Answer|Ответ)\b[^:\n]*:(?:\*\*)?\s*(.*)$", re.IGNORECASE)
-CLOSURE_RE = re.compile(r"^#{1,3}\s*(?:closure|закрыт)", re.IGNORECASE | re.MULTILINE)
+CLOSURE_LINE_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:BLITZ\s*\d*\s*[^\w\s]*\s*)?"
+    r"(?:CLOSURE|CLOSED|ЗАКРЫТИЕ|ЗАКРЫТО|ЗАКРЫТ)\b", re.IGNORECASE)
+CLOSURE_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T?\d{2}:\d{2}(?::\d{2})?Z?)?")
 CROSSCHECK_HEADING_RE = re.compile(r"^#{1,3}\s*(?:Cross-check of past blitzes|Сверка прошлых блицев)\s*$",
                                    re.IGNORECASE | re.MULTILINE)
 CLOSED_MARKERS = ("✅", "closed", "done", "ruled", "решено", "закрыто", "выполнено")
@@ -87,8 +68,195 @@ def parse_questions(path: Path, blitz: int) -> list[Question]:
     return questions
 
 
+def closure_marker(path: Path) -> str:
+    """The line that closes a blitz log, or "" when the log carries none (any of the four spellings, see CLOSURE_LINE_RE)."""
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if CLOSURE_LINE_RE.match(line):
+            return line.strip().lstrip("#").strip()
+    return ""
+
+
+def closure_date(marker: str) -> str:
+    found = CLOSURE_DATE_RE.search(marker)
+    return found.group(0) if found else ""
+
+
 def is_closed(path: Path) -> bool:
-    return bool(CLOSURE_RE.search(path.read_text(encoding="utf-8", errors="replace")))
+    return bool(closure_marker(path))
+
+
+@dataclass
+class BlitzState:
+    """One blitz number and whether anything still waits in it.
+
+    `closed` has two independent proofs, because most closed blitzes carry only one of them: a closure
+    marker in the log, or a LATER log — blitzes are strictly sequential (`new` writes the next queue while
+    the previous session ends), so once BLITZ37 ran, nothing in BLITZ35/36/40 can still be waiting for him
+    even though those READY files were never opened and carry no closure of their own.
+    """
+    number: int
+    ready: Path | None = None
+    active: Path | None = None
+    closure: str = ""
+    superseded_by: int | None = None
+
+    @property
+    def closed(self) -> bool:
+        return bool(self.closure) or self.superseded_by is not None
+
+    def why_closed(self) -> str:
+        if self.closure:
+            return f"closed {closure_date(self.closure) or ''}".strip()
+        if self.superseded_by is not None:
+            return f"superseded by BLITZ{self.superseded_by}"
+        return "open"
+
+
+# What a READY file writes into a question it no longer wants answered: the owner decided it elsewhere, the
+# Producer carried it into another register, or it never became a question at all.
+SETTLED_IN_READY_RE = re.compile(
+    r"(?i)\b(?:снят\w*|решено|решена|решены|решён\w*|перенесен\w*|перенесён\w*|отменен\w*|отменён\w*|не\s+спрашиваю|"
+    r"withdrawn|withdrew|dropped|already\s+(?:decided|answered|settled|ruled)|moved\s+to)\b|✅")
+PLACEHOLDER_RE = re.compile(r"<[^<>\n]{2,}>")
+
+
+def blitz_states(registers: Path) -> list[BlitzState]:
+    ready, active = numbered(registers, READY_RE), numbered(registers, ACTIVE_RE)
+    states = []
+    for number in sorted(set(ready) | set(active)):
+        state = BlitzState(number, ready.get(number), active.get(number))
+        if state.active is not None:
+            state.closure = closure_marker(state.active)
+        if not state.closure:
+            later = [n for n in active if n > number]
+            state.superseded_by = min(later, default=None)
+        states.append(state)
+    return states
+
+
+def question_block(path: Path, number: int) -> tuple[int, str]:
+    r"""(line, text) of one `Q<n>` heading AND its body, from a READY file; (0, "") when the heading is gone."""
+    line, buffer = 0, []
+    for index, text in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        heading = QUESTION_RE.match(text)
+        if heading:
+            if line:
+                return line, "\n".join(buffer)
+            if int(heading.group(1)) == number:
+                line = index
+                buffer.append(text)
+            continue
+        if line:
+            buffer.append(text)
+    return (line, "\n".join(buffer)) if line else (0, "")
+
+
+def _answered_in(block: str) -> str:
+    for line in block.splitlines():
+        answer = ANSWER_RE.match(line)
+        if answer and answer.group(1).strip().strip("«»"):
+            return answer.group(1).strip()
+    return ""
+
+
+ROW_CLOSED_RE = re.compile(r"^(?:-\s*)?(?:\[[xX]\]|✅)")
+
+
+def row_starts_closed(block: str) -> bool:
+    first = next((line for line in block.splitlines() if line.strip()), "")
+    return bool(ROW_CLOSED_RE.match(first.strip()))
+
+
+def owner_register_rows() -> list[dict]:
+    try:
+        import unanswered
+    except ImportError:
+        return []
+    try:
+        return list(unanswered.load().get("rows", []))
+    except OSError:
+        return []
+
+
+def register_blocks(registers: Path) -> list[tuple[str, int, str]]:
+    blocks: list[tuple[str, int, str]] = []
+    for name in ("OPEN.md", "TODO.md"):
+        path = registers / name
+        if path.is_file():
+            blocks.extend((name, line, block) for line, block in _blocks(path, by_heading=name == "OPEN.md"))
+    return blocks
+
+
+def settlement(question: Question, state: BlitzState, registers: Path,
+               blocks: list[tuple[str, int, str]], rows: list[dict]) -> str:
+    r"""Where a READY question was settled OUTSIDE its own ACTIVE log; "" means it still waits for him."""
+    if state.ready is not None:
+        line, block = question_block(state.ready, question.number)
+        if line:
+            if PLACEHOLDER_RE.search(question.title):
+                return f"{state.ready.name}:{line} (template placeholder, never asked)"
+            note = SETTLED_IN_READY_RE.search(block)
+            if note:
+                return f"{state.ready.name}:{line} («{note.group(0).strip()}» in the READY file)"
+    refs = _ref_patterns(question.blitz, question.number)
+    for row in rows:
+        if row.get("status") != "answered":
+            continue
+        text = f"{row.get('question', '')} {row.get('reason', '')}"
+        if any(ref.search(text) for ref in refs):
+            return f"unanswered {row.get('id', '?')} (answered)"
+    for name, line, block in blocks:
+        if not any(ref.search(block) for ref in refs):
+            continue
+        if name == "OPEN.md" and _open_block_ruled(block):
+            return f"{name}:{line} (ruled)"
+        if name == "TODO.md" and row_starts_closed(block):
+            return f"{name}:{line} (closed row)"
+    return ""
+
+
+CLOSURE_ANSWER_RE = re.compile(r"^\s*[-*]\s*Q(\d+)\b(.*)$")
+
+
+def closure_answers(path: Path) -> set[int]:
+    numbers: set[int] = set()
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    start = next((index for index, line in enumerate(lines) if CLOSURE_LINE_RE.match(line)), None)
+    if start is None:
+        return numbers
+    for line in lines[start:]:
+        found = CLOSURE_ANSWER_RE.match(line)
+        if found and ("«" in found.group(2) or re.search(r"(?i)\banswer", found.group(2))):
+            numbers.add(int(found.group(1)))
+    return numbers
+
+
+def answered_numbers(state: BlitzState) -> set[int]:
+    numbers = {q.number for q in parse_questions(state.active, state.number) if q.answer} if state.active else set()
+    if state.active is not None and state.closure:
+        numbers |= closure_answers(state.active)
+    return numbers
+
+
+def open_counts(state: BlitzState, registers: Path, blocks: list[tuple[str, int, str]],
+                rows: list[dict]) -> tuple[int, int, int, list[tuple[Question, str]]]:
+    """(open, asked, answered, [(question, where it was settled)]) for one blitz."""
+    answered = answered_numbers(state)
+    if state.ready is None:
+        return 0, len(answered), len(answered), []
+    asked = parse_questions(state.ready, state.number)
+    settled: list[tuple[Question, str]] = []
+    opened = 0
+    for question in asked:
+        if question.number in answered:
+            continue
+        where = settlement(question, state, registers, blocks, rows)
+        if where:
+            settled.append((question, where))
+        else:
+            opened += 1
+    known = len([question for question in asked if question.number in answered])
+    return opened, len(asked), known, settled
 
 
 # ------------------------------------------------------------------ tracing an answer
@@ -98,8 +266,6 @@ def _ref_patterns(blitz: int, number: int) -> list[re.Pattern]:
 
 
 def _blocks(path: Path, by_heading: bool) -> list[tuple[int, str]]:
-    """(line number, text) of the units a hit is judged in: whole `## ` sections (OPEN, brief) or single
-    list rows / paragraphs (TODO), so a ruling written under a heading still belongs to that heading."""
     out: list[tuple[int, str]] = []
     buffer: list[str] = []
     start = 1
@@ -121,7 +287,6 @@ def _blocks(path: Path, by_heading: bool) -> list[tuple[int, str]]:
 
 
 def _open_block_ruled(block: str) -> bool:
-    """An OPEN section is closed when it carries a real ruling line (not the template placeholder) or a check mark."""
     import ruling_gate
     heading = block.splitlines()[0] if block else ""
     if "✅" in heading:
@@ -134,12 +299,30 @@ def _todo_row_closed(block: str) -> bool:
     return any(marker in low for marker in CLOSED_MARKERS)
 
 
-def trace(question: Question, todo: Path, open_register: Path, briefs: list[Path]) -> tuple[str, str]:
-    """(verdict, where) for one answered question: done / queued / MISSING."""
+def todo_archives(registers: Path) -> list[Path]:
+    import register_archive
+    parents = registers.resolve().parents
+    return register_archive.archive_files(parents[2]) if len(parents) > 2 else []
+
+
+def open_archives(registers: Path) -> list[Path]:
+    parents = registers.resolve().parents
+    if len(parents) <= 2:
+        return []
+    archive = parents[2] / "work" / "archive"
+    return sorted(p for pattern in ("*/OPEN_closed_*.md", "*/OPEN_20[0-9][0-9]-[0-9][0-9].md") for p in archive.glob(pattern) if p.is_file())
+
+
+def trace(question: Question, todo: Path, open_register: Path, briefs: list[Path],
+          archives: list[Path] | tuple = (), open_archived: list[Path] | tuple = ()) -> tuple[str, str]:
+    r"""(verdict, where) for one answered question: done / queued / MISSING."""
     refs = _ref_patterns(question.blitz, question.number)
     title = question.title.lower()
     best: tuple[str, str] | None = None
-    for label, path in (("OPEN.md", open_register), ("TODO.md", todo), *[("brief", b) for b in briefs]):
+    sources = (("OPEN.md", open_register), *[("OPEN.md", a) for a in open_archived],
+               ("TODO.md", todo), *[("TODO.md", a) for a in archives],
+               *[("brief", b) for b in briefs])
+    for label, path in sources:
         if not path.is_file():
             continue
         for line, block in _blocks(path, by_heading=label != "TODO.md"):
@@ -166,7 +349,10 @@ def crosscheck(registers: Path, blitz: int, briefs: list[Path]) -> tuple[list[tu
     if active is None:
         raise FileNotFoundError(f"no BLITZ{blitz}_ACTIVE.md in {registers}")
     questions = parse_questions(active, blitz)
-    rows = [(q, *trace(q, registers / "TODO.md", registers / "OPEN.md", briefs)) for q in questions if q.answer]
+    archives = todo_archives(registers)
+    opened = open_archives(registers)
+    rows = [(q, *trace(q, registers / "TODO.md", registers / "OPEN.md", briefs, archives, opened))
+            for q in questions if q.answer]
     return rows, [q for q in questions if not q.answer]
 
 
@@ -186,7 +372,6 @@ def render_table(rows: list[tuple[Question, str, str]], unanswered: list[Questio
 
 
 def write_crosscheck(ready: Path, lines: list[str]) -> bool:
-    """Replace the body of the «Сверка прошлых блицев» table in a READY file; returns whether it was found."""
     text = ready.read_text(encoding="utf-8").replace("\r\n", "\n")
     heading = CROSSCHECK_HEADING_RE.search(text)
     if not heading:
@@ -216,6 +401,17 @@ def next_number(registers: Path) -> int:
     return max(found, default=0) + 1
 
 
+def pending_owner_questions() -> list[str]:
+    """Copy open decision questions into the next Blitz without reissuing their IDs."""
+    import unanswered
+
+    rows = [row for row in unanswered.load()["rows"] if row["status"] == "open"]
+    lines = ["## Без ответа", "", "| Вопрос | Что решаем | Что блокирует |", "|---|---|---|"]
+    for row in sorted(rows, key=lambda item: (item["priority"], item["id"])):
+        lines.append(f"| {row['id']} | {unanswered.cell(row['question'])} | {unanswered.cell(row['blocks'])} |")
+    return lines if rows else []
+
+
 def command_new(args: argparse.Namespace) -> int:
     registers = Path(args.registers)
     template = Path(args.template) if args.template else registers / "BLITZ_READY_TEMPLATE.md"
@@ -229,6 +425,10 @@ def command_new(args: argparse.Namespace) -> int:
         return 1
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     text = template.read_text(encoding="utf-8").replace("\r\n", "\n").replace("<N>", str(number)).replace("<date>", today)
+    if registers.resolve() == REGISTERS.resolve():
+        waiting = pending_owner_questions()
+        if waiting:
+            text = text.rstrip() + "\n\n" + "\n".join(waiting) + "\n"
     registers.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8", newline="\n")
     print(f"created {target.name}")
@@ -283,17 +483,32 @@ def command_crosscheck(args: argparse.Namespace) -> int:
 
 def command_status(args: argparse.Namespace) -> int:
     registers = Path(args.registers)
-    ready, active = numbered(registers, READY_RE), numbered(registers, ACTIVE_RE)
-    if not ready and not active:
+    states = blitz_states(registers)
+    if not states:
         print("no blitz files yet (`python tools/blitz.py new` opens BLITZ1_READY.md)")
         return 0
-    for number in sorted(ready):
-        asked = parse_questions(ready[number], number)
-        answered = {q.number for q in parse_questions(active[number], number) if q.answer} if number in active else set()
-        open_count = sum(1 for q in asked if q.number not in answered)
-        print(f"BLITZ{number}_READY: {open_count} open question(s) of {len(asked)}")
-    live = [n for n, path in sorted(active.items()) if not is_closed(path)]
-    print("active blitz: " + (", ".join(f"BLITZ{n}" for n in live) if live else "none"))
+    blocks = register_blocks(registers) if any(not state.closed for state in states) else []
+    rows = owner_register_rows()
+    live = [state for state in states if not state.closed]
+    closed = [state for state in states if state.closed]
+    for state in live:
+        opened, asked, _answered, settled = open_counts(state, registers, blocks, rows)
+        line = f"BLITZ{state.number}_READY: {opened} open question(s) of {asked}"
+        if state.active is None:
+            line += " — no ACTIVE log yet (questions still to ask)"
+        print(line)
+        for question, where in settled:
+            print(f"  Q{question.number} · {question.title} — not waiting: {where}")
+    print("active blitz: " + (", ".join(f"BLITZ{state.number}" for state in live) if live else "none"))
+    if args.all:
+        for state in closed:
+            opened, asked, answered, settled = open_counts(state, registers, blocks, rows)
+            print(f"BLITZ{state.number} · {state.why_closed()} — {answered} of {asked} answered, "
+                  f"{asked - answered - len(settled)} unaccounted")
+            for question, where in settled:
+                print(f"  Q{question.number} · {question.title} — settled: {where}")
+    elif closed:
+        print(f"closed blitzes: {len(closed)} — `blitz.py status --all` lists each with its closure and counts")
     return 0
 
 
@@ -310,7 +525,9 @@ def main(argv: list[str] | None = None) -> int:
     cross.add_argument("--blitz", type=int, help="blitz number (default: the latest before the newest READY)")
     cross.add_argument("--write", action="store_true", help="also write the table into the newest READY file")
     cross.set_defaults(func=command_crosscheck)
-    sub.add_parser("status", help="open questions and the active blitz").set_defaults(func=command_status)
+    status = sub.add_parser("status", help="open questions and the active blitz")
+    status.add_argument("--all", action="store_true", help="also list every closed blitz with its closure and counts")
+    status.set_defaults(func=command_status)
     args = parser.parse_args(argv)
     paths.console_safe()
     return args.func(args)

@@ -9,6 +9,12 @@ import pytest
 import hooks
 import mailbox_cursor
 
+@pytest.fixture(autouse=True)
+def _guard_blocking(monkeypatch):
+    import hooks as _h
+    monkeypatch.setattr(_h, "STOP_GUARD_SILENT", False)
+
+
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
@@ -139,12 +145,66 @@ def test_a_block_is_printed_as_the_json_claude_code_expects(project, monkeypatch
 
 
 # ------------------------------------------------------------------ wiring
-def test_the_shipped_settings_wire_both_hooks_to_project_relative_commands():
+def test_the_shipped_settings_wire_both_hooks_to_cwd_proof_fail_open_commands():
     wired = hooks.installed_hooks()
     assert wired == {"owner-message": True, "stop-guard": True}
     settings = json.loads((hooks.paths.PROJECT / ".claude" / "settings.json").read_text(encoding="utf-8"))
     commands = [h["command"] for group in settings["hooks"].values() for entry in group for h in entry["hooks"]]
-    # Portable python launcher, project-relative paths, no absolute path (Windows drive / POSIX root).
-    assert all(c.startswith("python3 tools/hooks.py") and "|| python tools/hooks.py" in c for c in commands)
-    assert all("C:" not in c and "/usr" not in c for c in commands)
+    # The script is found through CLAUDE_PROJECT_DIR, so a tab whose cwd drifted (a Worker that did `cd .runtime/...`)
+    # still runs it; a missing script must never block the owner's prompt (python exits 2 = BLOCK), hence `|| true`.
+    # Portable python launcher, no absolute path (Windows drive / POSIX root).
+    assert all(c.startswith('python3 "${CLAUDE_PROJECT_DIR:-.}/tools/hooks.py"') for c in commands)
+    assert all('|| python "${CLAUDE_PROJECT_DIR:-.}/tools/hooks.py"' in c and c.endswith("|| true") for c in commands)
+    assert all("C:" not in c and "/usr" not in c and "/var/home" not in c for c in commands)
     assert "outputStyle" not in settings  # no style file ships, so do not name a style that may not exist
+
+
+def test_wiring_detection_accepts_the_old_relative_command_too(tmp_path, monkeypatch):
+    settings = tmp_path / ".claude"
+    settings.mkdir()
+    (settings / "settings.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{"command":
+        "python3 tools/hooks.py owner-message || python tools/hooks.py owner-message"}]}], "Stop": [{"hooks": [{"command":
+        "python3 tools/hooks.py stop-guard"}]}]}}), encoding="utf-8")
+    monkeypatch.setattr(hooks.paths, "PROJECT", tmp_path)
+    assert hooks.installed_hooks() == {"owner-message": True, "stop-guard": True}
+
+
+def test_wiring_detection_is_false_when_a_hook_is_missing(tmp_path, monkeypatch):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(hooks.paths, "PROJECT", tmp_path)
+    assert hooks.installed_hooks() == {"owner-message": False, "stop-guard": False}
+
+
+# ------------------------------------------------------------------ keys never reach the tracked page
+@pytest.mark.parametrize("secret", [
+    "mstrl_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U",                 # Mistral shape
+    "sk-ant-" + "api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",               # Anthropic shape
+    "sk-or-v1-" + "0123456789abcdef0123456789abcdef0123456789abcdef",       # OpenRouter shape
+    "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",                        # GitHub token
+    "Zk3Qw9Lm2Xv8Bn5Tr7Yc1Hd4Jf6Gs0PaUeIoKiWqMzNxB",                        # unknown vendor: long mixed-case token with a digit
+])
+def test_a_pasted_key_is_redacted_before_it_is_written(project, secret):
+    assert hooks.append_owner_message("mistral sub key  " + secret + "  keep going") is True
+    page = (project / "OWNER_LAST_MESSAGES.md").read_text(encoding="utf-8")
+    assert secret not in page
+    assert hooks.REDACTED in page
+    assert "keep going" in page and "mistral sub key" in page   # the rest of the message survives
+
+
+def test_ordinary_long_tokens_are_not_redacted(project):
+    sha = "7b59186a" + "0" * 32                                   # lower-case hex digest
+    uuid = "a48ef953-0ca6-4e6c-84da-06ec65db7df4"
+    path = "/srv/work/project/work/agents/reports/ui/dc12/dock_cards_390x844.png"
+    assert hooks.append_owner_message(f"sha {sha} uuid {uuid} path {path} CamelCaseWithoutDigitsButVeryLongIdentifierNameHere") is True
+    page = (project / "OWNER_LAST_MESSAGES.md").read_text(encoding="utf-8")
+    for keep in (sha, uuid, path, "CamelCaseWithoutDigitsButVeryLongIdentifierNameHere"):
+        assert keep in page
+    assert hooks.REDACTED not in page
+
+
+def test_production_guard_is_silent():
+    import importlib
+    import hooks as _h
+    src = open(_h.__file__, encoding="utf-8").read()
+    assert "STOP_GUARD_SILENT = True" in src

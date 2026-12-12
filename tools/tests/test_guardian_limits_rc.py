@@ -21,6 +21,8 @@ RC = "/remote-control"
 COMPOSER = "❯ " + NL + "  ⏵⏵ bypass permissions on (shift+tab to cycle)"
 COMPOSER_RC_ON = "❯ " + NL + "  ⏵⏵ bypass permissions on · /rc"
 COMPOSER_MASKED = "❯ " + NL + "  ⏵⏵ bypass permissions on · 1 shell, 1 monitor · ← for agents"
+COMPOSER_RC_NOTICE = ("  /remote-control is active · Continue here, on your phone, or at https://claude.ai/code/session_x" + NL
+                      + COMPOSER)
 
 
 @pytest.fixture
@@ -106,12 +108,13 @@ def test_assess_load_blocks_over_each_limit_and_never_on_unmeasured():
     assert cpu.busy and "CPU 93% > 80%" in cpu.text()
     blind = guardian.assess_load(limits, Machine(error="no proc"), 0)
     assert not blind.busy and "not measurable" in blind.notes[0]
-    assert guardian.assess_load(Limits(), Machine(0.1, 99.0), 50).busy is False  # no limits = no brake
+    assert guardian.assess_load(Limits(), Machine(0.1, 99.0), 0).busy is False  # no RAM/CPU limit = no load brake
+    assert "workers 1/0" in guardian.assess_load(Limits(), Machine(0.1, 99.0), 1).text()
 
 
 # ------------------------------------------------------------------ the nudge
 def test_busy_machine_nudge_tells_the_producer_not_to_open_new(workdir):
-    config = make_config(limits=Limits(min_free_ram_gb=2.0), roster=[Seat("deepseek", "DS", 2)])
+    config = make_config(limits=Limits(max_workers=99, min_free_ram_gb=2.0), roster=[Seat("deepseek", "DS", 2)])
     g, fake, _clock = harness(workdir, config, machine=lambda: Machine(1.0, 10.0))
     fake.add("Producer", screen="idle composer")
     fake.add("DS worker 1", screen="busy")
@@ -133,7 +136,7 @@ def test_worker_cap_reached_suppresses_roster_short_but_does_not_nag(workdir):
 
 
 def test_roster_short_nudge_still_fires_when_the_machine_is_fine(workdir):
-    config = make_config(limits=Limits(min_free_ram_gb=2.0), roster=[Seat("deepseek", "DS", 2)])
+    config = make_config(limits=Limits(max_workers=99, min_free_ram_gb=2.0), roster=[Seat("deepseek", "DS", 2)])
     g, fake, _clock = harness(workdir, config, machine=lambda: Machine(9.0, 10.0))
     fake.add("Producer", screen="idle composer")
     fake.add("DS worker 1", screen="busy")
@@ -175,6 +178,15 @@ def test_remote_control_typed_once_per_tab_across_many_ticks(workdir):
     assert g.state["remoteControl"][producer]["state"] == "typed"
 
 
+def test_remote_control_matches_a_blitz_pane_claude_renamed(workdir):
+    g, fake, _clock = harness(workdir, rc_config())
+    renamed = fake.add("BLITZ15 brief from coordinator", screen=COMPOSER)
+    other = fake.add("Blitzkrieg notes", screen=COMPOSER)
+    g.tick(now=100.0)
+    assert len(rc_sends(fake, renamed)) == 1
+    assert rc_sends(fake, other) == []
+
+
 def test_remote_control_works_with_autonomy_off(workdir):
     g, fake, _clock = harness(workdir, rc_config(), autonomy=False)
     producer = fake.add("Producer", screen=COMPOSER)
@@ -197,6 +209,14 @@ def test_remote_control_already_on_is_recorded_not_typed(workdir):
     g, fake, _clock = harness(workdir, rc_config())
     producer = fake.add("Producer", screen=COMPOSER_RC_ON)
     g.tick(now=100.0)
+    assert rc_sends(fake) == [] and g.state["remoteControl"][producer]["state"] == "on"
+
+
+def test_remote_control_notice_line_counts_as_on_when_the_bar_shows_no_rc(workdir):
+    g, fake, _clock = harness(workdir, rc_config())
+    producer = fake.add("Producer", screen=COMPOSER_RC_NOTICE)
+    g.tick(now=100.0)
+    g.tick(now=400.0)
     assert rc_sends(fake) == [] and g.state["remoteControl"][producer]["state"] == "on"
 
 
@@ -279,3 +299,23 @@ def test_remote_control_is_typed_before_the_bootstrap_brief(workdir):
     g.tick(now=101.0)
     g.tick(now=102.0)
     assert len(rc_sends(fake)) == 1, "the per-tick step must not type a second time after the launch path did"
+
+
+def test_owner_feed_page_never_opened_after_bootstrap(workdir, monkeypatch, tmp_path):
+    import paths
+    monkeypatch.setattr(paths, "RUNTIME", tmp_path / ".runtime")
+    show = paths.RUNTIME / "show"
+    show.mkdir(parents=True, exist_ok=True)
+    (show / "ЧАТ.md").write_text("# x\n", encoding="utf-8")
+
+    class ComposerOrca(FakeOrca):
+        def __call__(self, *args, **kw):
+            out = super().__call__(*args, **kw)
+            if args[:2] == ("terminal", "create"):
+                self.screens[out["result"]["terminal"]["handle"]] = COMPOSER
+            return out
+    fake = ComposerOrca()
+    g, _u, _c = harness(workdir, rc_config(), orca=fake)
+    g.tick(now=100.0)
+    g.tick(now=101.0)
+    assert not [c for c in fake.calls if tuple(c[:2]) == ("file", "open")]

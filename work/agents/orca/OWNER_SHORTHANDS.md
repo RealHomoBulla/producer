@@ -7,9 +7,12 @@ Add a row whenever he introduces a new one (his words + date).
 
 | he says | do |
 |---|---|
-| «подключи мои аккаунты», «настрой ключи» / "connect my accounts" | `START_PROMPT.md` §0a: setup.py → he logs in himself → he pastes key values into his keys file (`[paths] keys_file`) → probe every route → roster in `producer.toml` |
+| «подключи мои аккаунты», «настрой ключи» / "connect my accounts" | `FIRST_RUN.md` §1: setup.py → he logs in himself → he pastes key values into his keys file (`[paths] keys_file`) → probe every route → roster in `producer.toml` |
 | «добавь бекап-продюсера <модель>», «поменяй ростер», «перезапусти гардиана» / "add a backup producer", "change the roster", "restart the guardian" | `work/agents/knowledge/GUARDIAN.md` §1–7: the exact steps, the `producer.toml` snippet and the command that proves each change. The Guardian only counts and reminds; the Producer launches the seat |
-| **«новый проект», «старт», «вот задача: …»** / "new project", "start" (empty brief) | the kickoff, `START_PROMPT.md` §0: brief questions one at a time → `work/БРИФ.md` (`BRIEF.md`) → first plan → first Run |
+| **«новый проект», «старт», «вот задача: …»** / "new project", "start" (empty brief) | the kickoff, `FIRST_RUN.md` §2: brief questions one at a time → `work/БРИФ.md` (`BRIEF.md`) → first plan → first Run |
+| **«связь»** / "sync" (a status digest on the owner's keyword) | [`state/SVYAZ_MARKS.md`](../state/SVYAZ_MARKS.md): progress block (if `[status] progress_command` is set), a timestamp mark, from the second mark 10–30 one-sentence bullets of what was done since the previous one, then append the mark |
+| «прогони тестером», «запусти тестера» / "run a tester" | [`roles/TESTER.md`](roles/TESTER.md): set the tester seat's count to 1, write its brief into `.runtime/briefs/<date>/`, queue it |
+| a link to a skill, repository, package or MCP server | [`knowledge/SKILL_INTAKE.md`](../knowledge/SKILL_INTAKE.md): four gates; nothing is installed or named in a brief before them |
 | «обнови бриф», «поменялось: …» / "update the brief" | rewrite the touched sections of `work/БРИФ.md` in place, date in the status line, check `TODO.md` rows it affects |
 | `usage`, «лимиты», «квоты», «какие модели доступны» / "limits", "quota" | run `python tools/usage.py` (read-only; `--json` for the machine form; the probes behind it are in `ROUTING.md` §Probes and availability) and answer in his language, short: which routes are alive, what % of each window is left, when it resets |
 | «посоветуй где взять ещё usage», «какие модели брать» / "where can I get more usage", "which models" | read `work/agents/knowledge/MODEL_ADVICE.md` (which model for which job, where to buy more capacity — dated, re-probe before relying) and answer in two or three lines for HIS accounts; if he wants a different setup, show `python tools/setup.py --list-presets` |

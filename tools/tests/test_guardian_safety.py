@@ -116,6 +116,29 @@ def test_agent_gone_but_shell_survives_is_a_dead_producer(workdir):
     assert g.producer_handle != shell
 
 
+def test_bash_prompt_confirms_exit_when_orca_omits_agent_identity(workdir):
+    config = make_config(absent_confirm_ticks=2, startup_grace_seconds=0.0)
+    config.routes = [Route(name="codex", command="codex", agent="codex")]
+    g, fake, _ = harness(workdir, config)
+    old = fake.add("Producer", agent="codex", screen="idle composer")
+    g.tick(now=100.0)
+
+    row = next(row for row in fake.terminals if row["handle"] == old)
+    del row["agentIdentity"]
+    fake.screens[old] = "Previous Codex output\nuser@host:/srv/work/project$"
+    g.tick(now=110.0)
+    assert g.producer_handle == old, "a prompt in TUI output alone is insufficient"
+
+    row["title"] = "user@host:/srv/work/project"
+    fake.calls.clear()
+    g.tick(now=200.0)
+    assert _mutations(fake) == [], "skip input on the first confirmed shell screen"
+    g.tick(now=260.0)
+    assert _creates(fake)
+    assert g.producer_handle != old
+    assert not any(_flag(call, "--terminal") == old for call in _mutations(fake))
+
+
 # ------------------------------------------------------------------ idle / roster / nudges
 def test_roster_count_zero_disables_the_seat(workdir):
     config = make_config(roster=[Seat("off", "Off", 0)])
@@ -257,7 +280,69 @@ def test_plain_shell_pane_gets_no_dialog_fix(workdir):
     assert not any(_flag(c, "--terminal") == shell for c in _mutations(fake))
 
 
+def test_worker_shell_with_missing_agent_identity_is_not_touched_or_counted(workdir):
+    g, fake, _ = harness(workdir, make_config())
+    producer = fake.add("Producer", screen="idle composer")
+    title = "user@host:/fake/project"
+    shell = fake.add(title, screen=f"Connection lost\n{title}$", agent=None)
+
+    g.tick(now=100.0)
+
+    assert not any(_flag(call, "--terminal") == shell for call in _mutations(fake))
+    live = {str(row.get("handle")) for row in g._others(fake.terminals, producer)}
+    assert shell not in live
+
+
+def test_unknown_identity_tui_without_shell_prompt_stays_in_roster(workdir):
+    g, fake, _ = harness(workdir, make_config())
+    producer = fake.add("Producer", screen="idle composer")
+    worker = fake.add("OpenAI Codex", screen="Working (12s · esc to interrupt)", agent=None)
+
+    live = {str(row.get("handle")) for row in g._others(fake.terminals, producer)}
+
+    assert worker in live
+
+
 # ------------------------------------------------------------------ bootstrap receipt
+def test_shell_after_launch_receives_no_producer_bootstrap(workdir):
+    g, fake, _ = harness(workdir, make_config())
+    create = fake.__call__
+
+    def shell_instead(*args, **kwargs):
+        result = create(*args, **kwargs)
+        if args[:2] == ("terminal", "create"):
+            handle = result["result"]["terminal"]["handle"]
+            fake.terminals[-1].update(title="owner@host:~/project")
+            fake.terminals[-1].pop("agentIdentity")
+            fake.screens[handle] = "Error: No space left on device\nowner@host:~/project$"
+        if args[:2] == ("terminal", "wait"):
+            raise guardian.orca_cli.OrcaCliError("timeout")
+        return result
+
+    g.orca = shell_instead
+    g.tick(now=100.0)
+    assert not g.binding["bootstrapped"]
+    assert not any(call[:2] == ["terminal", "send"] for call in fake.calls)
+    assert g.state["launchRetryAt"] == 160.0
+    g._handle_absent([], None, "absent-agent-gone", 150.0)
+    assert len(_creates(fake)) == 1
+
+
+def test_producer_is_not_launched_when_binding_cannot_be_persisted(workdir, monkeypatch):
+    g, fake, _ = harness(workdir, make_config())
+    write_json = guardian._write_json
+
+    def full_disk(path, value):
+        if path == g.state_path:
+            raise OSError("No space left on device")
+        return write_json(path, value)
+
+    monkeypatch.setattr(guardian, "_write_json", full_disk)
+    with pytest.raises(OSError, match="No space left"):
+        g._launch(Route("main", "claude --x"), "death", 100.0)
+    assert not _creates(fake)
+
+
 def test_stalled_paste_is_unverified_then_verified_on_retry(workdir):
     g, fake, _ = harness(workdir, make_config(bootstrap_receipt_seconds=6.0))
     fake.swallow_enter = True
@@ -327,14 +412,51 @@ def test_old_seat_stays_when_the_successor_brief_is_unconfirmed(workdir):
     assert any(item["handle"] == old for item in g.state["pendingClose"])
 
 
-def test_stalled_rotation_never_hard_closes(workdir):
-    g, fake, old = _start_rotation(workdir, rotate_max_asks=2, rotate_ask_minutes=1.0)
-    for moment in (200.0, 300.0, 400.0, 2400.0, 5000.0):
+def test_stalled_side_chat_starts_one_successor_in_original_run(workdir, monkeypatch):
+    g, fake, old = _start_rotation(workdir, rotate_max_asks=2, rotate_ask_minutes=1)
+    monkeypatch.setattr(guardian.paths, "resolve_run", lambda: "run_original")
+    write_handover(g, 101.0)
+    write_handover(g, 110.0, checkpoint=False)
+    side = g.runtime / "side-rotation"
+    side.mkdir()
+    (side / "checkpoint.json").write_text('{"scope":"side-conversation"}')
+    g.tick(now=166.0)
+    assert len([t for t in _sent(fake) if t.startswith("ROTATE NOW")]) == 2
+    assert not _creates(fake)
+    for moment in (226.0, 286.0, 346.0):
         g.tick(now=moment)
-    asks = [t for t in _sent(fake) if t.startswith("ROTATE NOW")]
-    assert len(asks) == 2
-    assert not _creates(fake) and not _closes(fake)
-    assert any(row["kind"] == "incident-rotation-stalled" for row in g.actions)
+    assert len(_creates(fake)) == 1 and not _closes(fake)
+    assert old in g.state["retired"] and not g.state["pendingClose"]
+    assert g.binding["bootstrapped"] and g.producer_handle != old
+    assert g.binding["run"] == "run_original"
+    assert any("run_original" in text and old in text for text in _sent(fake))
+
+
+def test_stalled_rotation_waits_for_route_and_preserves_uncommitted_handover(workdir, monkeypatch):
+    g, fake, old = _start_rotation(workdir, rotate_max_asks=1, rotate_ask_minutes=1)
+    write_handover(g, 110.0)
+    g.git_runner.dirty = True
+    with monkeypatch.context() as blocked:
+        blocked.setattr(g, "pick_route", lambda *args: None)
+        g.tick(now=170.0)
+        assert g.producer_handle == old and not _creates(fake)
+    fake.swallow_enter = True
+    g.tick(now=180.0)
+    assert len(_creates(fake)) == 1 and not g.binding["bootstrapped"]
+    g.tick(now=190.0)
+    assert len(_creates(fake)) == 1 and not _closes(fake)
+    assert g.handover_path.read_text().strip() == "# NOW"
+
+
+def test_rotation_deadline_preserves_preexisting_draft(workdir):
+    g, fake, _ = harness(workdir, make_config(seat_max_hours=3 / 3600, rotate_max_asks=1, rotate_ask_minutes=1))
+    old = fake.add("Producer", screen="idle composer")
+    g.tick(now=100.0)
+    fake.drafts[old] = "unfinished owner message"
+    for moment in (105.0, 166.0, 180.0):
+        g.tick(now=moment)
+    assert fake.drafts[old] == "unfinished owner message"
+    assert len(_creates(fake)) == 1 and not _closes(fake)
 
 
 def test_close_refusal_keeps_the_old_seat_pending_and_visible(workdir):
@@ -366,3 +488,40 @@ def test_rotation_request_is_void_if_a_different_pane_is_bound(workdir):
     write_handover(g, 110.0)
     g.tick(now=120.0)
     assert not _closes(fake)
+
+@pytest.mark.parametrize("record", [
+    {"phase": "done", "at": 1.0, "by": "hand-written marker"},
+    {"phase": "asked"},
+    {"phase": "asked", "askedAt": "not-a-number"},
+])
+def test_a_rotation_record_without_an_ask_time_is_void_not_a_crash(workdir, record):
+    g, fake, old = harness(workdir, make_config(seat_max_hours=3.0))[0:3]
+    g.tick(now=100.0)
+    g.state["rotation"] = dict(record, handle=g.producer_handle)
+    g.tick(now=110.0)  # used to raise KeyError: 'askedAt' on every tick
+    assert g.state.get("rotation") is None
+    assert not _closes(fake)
+
+
+def test_queue_add_never_reuses_an_id(workdir, monkeypatch, capsys):
+    """Four lines added for one seat in one second shared an id, and the Guardian launched only the first."""
+    import argparse
+    queue = workdir / "queue.jsonl"
+    monkeypatch.setattr(guardian, "WORKER_QUEUE", "queue.jsonl")
+    monkeypatch.setattr(guardian.paths, "PROJECT", workdir)
+    monkeypatch.setattr(guardian.time, "strftime", lambda fmt: "20261103-000000")
+    seat = Seat(name="go-spare", command="x", count=1, title_prefix="GS")
+    monkeypatch.setattr(guardian, "load_config", lambda: make_config(roster=[seat]))
+
+    titles = iter("tuvwxyz")
+
+    def add(**kw):
+        ns = argparse.Namespace(add=True, seat="go-spare", id=kw.get("id"), title=next(titles), brief="", product="")
+        return guardian.command_queue(ns)
+
+    assert [add(), add(), add()] == [0, 0, 0]
+    ids = [json.loads(line)["id"] for line in queue.read_text(encoding="utf-8").splitlines()]
+    assert len(ids) == len(set(ids)) == 3
+    assert add(id=ids[0]) == 2                     # an explicit repeat is refused
+    assert len(queue.read_text(encoding="utf-8").splitlines()) == 3
+

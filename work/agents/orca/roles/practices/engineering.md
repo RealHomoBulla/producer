@@ -1,0 +1,1 @@
+Reproduce the failing action on the named revision, including interrupted writes, retries and old records when the incident involves them. Return the red observation, exact paths, change and green replay, and the fixture for independent acceptance.

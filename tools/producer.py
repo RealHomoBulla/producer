@@ -226,6 +226,22 @@ def command_status(_args: argparse.Namespace) -> int:
     return 0
 
 
+def keys_problem(keys: Path, root: Path) -> str:
+    """"" or why a key file could reach git: inside the repository, or a key-like file already tracked."""
+    try:
+        keys.resolve().relative_to(Path(root).resolve())
+        return f"keys file {keys} is inside the repository"
+    except ValueError:
+        pass
+    try:
+        done = subprocess.run(["git", "-C", str(root), "ls-files", "--", "*.env", "*keys.env"], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=30, creationflags=_hidden())
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    tracked = done.stdout.split()
+    return f"key-like file tracked by git: {', '.join(tracked)}" if tracked else ""
+
+
 def doctor_checks() -> list[tuple[str, str, str]]:
     """(level, what, fix) per check; level is ok / WARN / FAIL. Read-only: nothing is started or written."""
     rows: list[tuple[str, str, str]] = []
@@ -298,6 +314,18 @@ def doctor_checks() -> list[tuple[str, str, str]]:
             add("ok", "Claude hooks wired (owner-message, stop-guard)")
     except Exception:  # noqa: BLE001 - optional check
         pass
+    for rel in ("work/agents/state/PROMISES_STATE.json", "work/agents/state/SVYAZ_MARKS.md"):
+        present = (PROJECT / rel).is_file()
+        add("ok" if present else "WARN", f"{rel} " + ("exists" if present else "is missing"),
+            "" if present else "run `python tools/setup.py` (creates the starter pages)")
+    problem = keys_problem(keys, PROJECT)
+    add("FAIL" if problem else "ok", problem or "keys file is outside the repository and no key file is tracked",
+        "move the file outside the repository, `git rm --cached` it and rotate the keys" if problem else "")
+    log, cursor = producer_mailbox.actionable_log(), paths.RUNTIME / "actionable.cursor"
+    if log.is_file() and not cursor.is_file():
+        add("WARN", "the mailbox has rows but no cursor", "python tools/mailbox_cursor.py, then ack the last handled line")
+    else:
+        add("ok", "mailbox cursor " + ("present" if cursor.is_file() else "not needed yet (no mail)"))
     language = paths.owner_language()
     other = "en" if language == "ru" else "ru"
     stray = [p for kind in ("digest", "unanswered") if not paths.owner_page(kind, language).exists()
@@ -341,6 +369,10 @@ def command_bind_run(args: argparse.Namespace) -> int:
     state = _read_json(SUPERVISOR)
     state["activeRunId"] = run
     state["boundAt"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    # The seat that binds is the seat that lives: the Guardian and the hooks read this field.
+    handle_env = str(os.environ.get("ORCA_TERMINAL_HANDLE") or "")
+    if handle_env:
+        state["activeHandle"] = handle_env
     RUNTIME.mkdir(parents=True, exist_ok=True)
     SUPERVISOR.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"bound Run {run} (recorded in {SUPERVISOR.relative_to(PROJECT).as_posix()})")
@@ -373,6 +405,8 @@ def command_checkpoint(_args: argparse.Namespace) -> int:
         "version": 1,
         "createdAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "reportedBy": "producer",
+        # The writer's terminal: the Guardian counts a checkpoint as bootstrap proof only for the bound seat.
+        "handle": str(os.environ.get("ORCA_TERMINAL_HANDLE") or ""),
         "activeRun": None,
         "tasks": {},
         "gitStatus": _git_lines("status", "--short"),

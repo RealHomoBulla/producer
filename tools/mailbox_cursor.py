@@ -1,19 +1,14 @@
-"""Read the Producer's mailbox log BY CURSOR, never by clock.
+r"""Read the Producer's mailbox log BY CURSOR, never by clock.
 
 The drainer (drain_mailbox.py) acks every Delivery, so `check --peek` shows nothing and the
 mailbox is the actionable log (producer_mailbox.py). The cursor is the last PHYSICAL line (1-based)
 the Producer has handled, kept in `.runtime/actionable.cursor` as `<line> <message-id>`; the log is
 append-only and never rotated, so a line number never moves.
 
-    mailbox_cursor.py            # = new: every line after the cursor, numbered (read-only)
-    mailbox_cursor.py status     # one line: cursor, file size in lines, how many new, by type
-    mailbox_cursor.py ack <N>    # handled through line N: moves the cursor forward (never back
-                                 # without --force)
-
-No cursor yet: `new` refuses to guess (exit 2) and shows the last lines with their numbers.
-Never start from EOF: that is exactly the «since now» loss.
-Exit codes: 0 ok · 2 no cursor / bad request.
-"""
+mailbox_cursor.py            # = new: every line after the cursor, numbered (read-only)
+mailbox_cursor.py status     # one line: cursor, file size in lines, how many new, by type
+mailbox_cursor.py ack <N>    # handled through line N: moves the cursor forward (never back
+# without --force)"""
 from __future__ import annotations
 
 import argparse
@@ -23,6 +18,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+import lead
 import paths
 import producer_mailbox
 
@@ -30,6 +26,7 @@ LOG = Path(os.environ.get("PRODUCER_ACTIONABLE_LOG", str(producer_mailbox.action
 CURSOR = Path(os.environ.get("PRODUCER_ACTIONABLE_CURSOR", str(paths.RUNTIME / "actionable.cursor")))
 SHOW_WITHOUT_CURSOR = 15
 BODY_CHARS = 300
+LANE_OWNED = [0]  # rows hidden from the Producer by the last new_rows() call
 
 
 def complete_lines(log: Path) -> list[str]:
@@ -61,12 +58,18 @@ def parse(line: str) -> dict:
 
 
 def new_rows(log: Path, cursor: Path) -> tuple[int | None, list[tuple[int, dict]]]:
+    LANE_OWNED[0] = 0
     lines = complete_lines(log)
     mark = read_cursor(cursor)
     start = 0 if mark is None else mark[0]
-    return (None if mark is None else mark[0]), [
-        (number, parse(text)) for number, text in enumerate(lines, 1) if number > start and text.strip()
-    ]
+    rows = [(number, parse(text)) for number, text in enumerate(lines, 1) if number > start and text.strip()]
+    if not any(row.get("lead") for _, row in rows):
+        return (None if mark is None else mark[0]), rows
+    runtime = cursor.parent
+    live, cursors = lead.live_lanes(runtime), lead.lane_cursors(runtime)
+    mine = [(n, r) for n, r in rows if not lead.owner(dict(r, line=n), live, cursors)]
+    LANE_OWNED[0] = len(rows) - len(mine)
+    return (None if mark is None else mark[0]), mine
 
 
 def render(number: int, row: dict) -> str:
@@ -85,7 +88,8 @@ def command_new(log: Path, cursor: Path) -> int:
         for number, text in list(enumerate(lines, 1))[-SHOW_WITHOUT_CURSOR:]:
             print(render(number, parse(text)))
         return 2
-    print(f"cursor {mark} · {len(rows)} new")
+    owned = f" · {LANE_OWNED[0]} lane-owned (lead.py inbox)" if LANE_OWNED[0] else ""
+    print(f"cursor {mark} · {len(rows)} new{owned}")
     for number, row in rows:
         print(render(number, row))
     return 0
@@ -98,7 +102,8 @@ def command_status(log: Path, cursor: Path) -> int:
     cursor_text = "none" if mark is None else str(mark)
     new_text = "?" if mark is None else f"{len(rows)} new" + (
         " (" + ", ".join(f"{k} {v}" for k, v in sorted(kinds.items())) + ")" if kinds else "")
-    print(f"mailbox {log}: {total} lines · cursor {cursor_text} · {new_text}")
+    owned = f" · {LANE_OWNED[0]} lane-owned" if LANE_OWNED[0] else ""
+    print(f"mailbox {log}: {total} lines · cursor {cursor_text} · {new_text}{owned}")
     return 0 if mark is not None else 2
 
 

@@ -24,14 +24,17 @@ Format: one bullet per path, `` `path/` — purpose``. Folders end with `/`. Kee
 ## Agent tooling
 
 - `.github/` — GitHub configuration
-- `.github/workflows/` — CI: doc check, structure check and the tool tests on Windows and Linux
+- `.github/workflows/` — CI: doc check, structure check and the tool tests on Linux (Windows untested for now)
 - `.claude/` — Claude Code project settings (`settings.json`: output style and the two optional hooks) and skills
 - `.claude/skills/` — skills every Claude seat loads
 - `.claude/skills/writing-for-agents/` — how to write pages, briefs and skills agents can use
 - `.claude/skills/docs-checkup/` — the heavy documentation audit, only on the word «чекап» / `checkup`
 - `.claude/skills/work-recall/` — find things in `work/` without reading blind
-- `tools/` — Producer toolchain: paths, digest, unanswered, commit review, mailbox, context index, knowledge gate, status, Guardian (load limits, Remote Control opt-in), worker launcher/closer/reaper (`worker.py`), setup, structure check, doc check, Claude hooks, dev server, safe update, blitz queue and cross-check (`blitz.py`)
+- `docs/` — method documents for agents
+- `docs/agents/` — lead lanes and lead roles
+- `tools/` — Producer toolchain: paths, digest, unanswered, commit review, mailbox, context index, knowledge gate, status, Guardian (load limits, Remote Control opt-in), worker launcher/closer/reaper (`worker.py`), setup, structure check, doc check, Claude hooks, dev server, safe update, blitz queue and cross-check (`blitz.py`); heavy-run gate, clean copies and scratch reaper, lead lanes, load modes
 - `tools/tests/` — pytest for every tool (`python -m pytest -q tools/tests`)
+- `tools/heavy_env/` — the loaders that put a Worker tab's heavy commands into the machine-wide line (`tools/heavy.py`)
 - `tools/templates/` — owner-page seed templates per language (setup.py --lang en swaps the Russian seeds for these)
 - `tools/templates/en/` — the English seed pages
 
@@ -44,6 +47,10 @@ Format: one bullet per path, `` `path/` — purpose``. Folders end with `/`. Kee
 - `work/agents/registers/` — TODO, OPEN, REPORTS, far drawer, polishing, blitz READY/ACTIVE files
 - `work/agents/orca/` — how the Producer, Workers and Guardian operate; models and routing
 - `work/agents/knowledge/` — current facts about the product, one page per domain (this page included)
+- `work/agents/state/leads/` — one state page per lead lane
+- `work/agents/orca/roles/` — lead pages and practice cards
+- `work/agents/orca/roles/practices/` — one card per practice role
+- `work/agents/orca/templates/` — brief, state and report templates
 - `work/agents/reports/` — dated Worker reports, one subfolder per topic (topic folders need no line here)
 
 ## Not tracked

@@ -1,4 +1,4 @@
-﻿# Machine traps
+# Machine traps
 
 Each entry is symptom → cause → fix. These are cross-platform operating notes; provider limits and live Orca state still need a fresh check.
 
@@ -52,3 +52,15 @@ N Claude seats; max M heavy test runs at once») and refresh them when the machi
 
 - A process-list pipeline reports itself as the target → its search text also appears in the shell command line → verify by executable name, parent, and working directory; avoid broad grep/kill patterns.
 - A status or quota display says a route is live, but its terminal shows a limit/error → the display is stale or measures account setup rather than usable inference → trust a fresh model-specific smoke test and the live terminal response.
+
+## Lessons from long multi-agent runs
+
+- A worker's copy of the repo links dependencies to the dirty main tree → tests pass on uncommitted code → allocate copies with `tools/clean_copy.py`, never symlink by hand.
+- A commit-less `git commit` in a shared tree sweeps another seat's staged files → always `--only` with exact paths.
+- `git stash` in a shared tree hides other seats' work → never; check «red at HEAD» in a clean copy.
+- A script that opens a file for writing before reading it truncates it → read into a variable first.
+- A build tool with no `--help` runs on any argument and rewrites shared files → read its parser first.
+- Backticks, `$()` or `rm` on a variable path in a shell argument trigger prompts that stall a Worker → use files (`--body-file`) and literal paths.
+- A locked OS keyring after a reboot hangs `git push` and some CLIs → unlock it before an unattended run.
+- Tests run with `GIT_DIR` pointing at the real repository rewrite it → no `GIT_*` variables in tests.
+- A long blocking wait inside a Producer turn hides the owner's message → run it in the background and end the turn.
