@@ -237,3 +237,19 @@ never start a live `supervise` loop to try a change — it would type into real 
 - The receipt proof reads the composer draft that `orca terminal read` reports; a host that never reports `draft` falls back
   to the last four screen lines for the `[Pasted …]` marker.
 - Quota meters: routes are judged by a probe (liveness) and by the limit message on screen, not by a live percentage.
+
+## 12. Lanes, promises and heavy runs
+
+- `python tools/guardian.py queue` / `queue --add` — the Worker queue the Guardian launches from; `leads off` turns lanes off
+  ([LEADS](../../../docs/agents/LEADS.md)).
+- An idle Producer is asked to sweep `tools/producer_selfcheck.py` promises when the sweep is due.
+- `python tools/worker.py heavy --detach --log <file> -- <cmd>` queues heavy runs; `python tools/load_mode.py status` shows
+  the CPU ceiling; `python tools/clean_copy.py inventory` lists copies and `tools/disk_guard.py` reaps settled ones.
+
+## Night mode and quota pools
+
+- Declare pools as `[[usage.pools]]` in `producer.toml`; schedule `python tools/usage_log.py tick` hourly; read with `python tools/pool_burn.py table`.
+- `[night]` profiles: `python tools/load_mode.py day|night` sets machine load and seat counts together.
+- Pace one pool's week: `python tools/claude_pace.py set --end <ISO time>`, then `run` hourly after the tick. The `claude_*` names are historical; any pool works.
+- Morning: `python tools/night_report.py`, `python tools/night_page.py`, `python tools/morning_alarm.py`.
+- The tools install no timer: the owner schedules them.

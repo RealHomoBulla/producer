@@ -27,6 +27,20 @@ honest about the files and commands it names.
 Fixtures that still echo the source and are harmless (they assert behaviour, not facts): the timezone `Europe/Moscow` in a few
 setup/config tests, and Russian owner-page wording in the digest/unanswered tests (the Russian owner is a supported language).
 
+## Added in the 2026-12 sync
+
+| here | what it is |
+|---|---|
+| `tools/guardian.py`, `tools/worker.py`, `tools/lead.py`, `tools/lead_batch.py`, `tools/lead_cadence.py`, `tools/brief_points.py` | queue, launches, lead lanes |
+| `tools/heavy.py`, `tools/heavy_env/`, `tools/clean_copy.py`, `tools/scratch_allocator.py`, `tools/disk_guard.py`, `tools/tmp_sweep.py`, `tools/safe_kill.py`, `tools/ignore_list.py`, `tools/load_mode.py` | machine safety |
+| `tools/hooks.py`, `tools/drain_mailbox.py`, `tools/mailbox_cursor.py`, `tools/producer_mailbox.py`, `tools/handover_rotate.py`, `tools/state_io.py`, `tools/orca_cli.py` | continuity |
+| `tools/blitz.py`, `tools/unanswered.py`, `tools/digest.py`, `tools/producer_selfcheck.py`, `tools/commit_review.py`, `tools/ruling_gate.py`, `tools/register_archive.py`, `tools/log_months.py`, `tools/day_batch.py` | owner method and registers |
+| `docs/agents/`, `work/agents/orca/roles/`, `work/agents/orca/templates/` | lead lanes, role cards, templates |
+| `work/agents/orca/FIRST_RUN.md`, `ROTATION.md`, `PRODUCER_CRAFT.md`, `WORKER_CARD.md`, `LEAD_SCHEDULE.md` | method pages |
+| `work/agents/knowledge/SKILL_INTAKE.md`, `UNTRUSTED_CONTENT.md`, `work/agents/state/SVYAZ_MARKS.md` | intake, untrusted text, status marks |
+
+Not carried: provider usage logging and morning report, third-party skill texts (licences), second-machine offload.
+
 ## Left behind on purpose
 
 - Everything about the source product: its economy, pricing and generation tools, game checklist, server/client sync, workstation

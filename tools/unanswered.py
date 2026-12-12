@@ -1,4 +1,4 @@
-"""What the owner never got round to answering — collected before it can be forgotten.
+r"""What the owner never got round to answering — collected before it can be forgotten.
 
 The failure this closes is **not** his memory; it is that the question disappears with
 the session that asked it. A Producer asks something mid-turn, he is doing three things at
@@ -9,15 +9,19 @@ Three deliberate choices:
 
 1. **This is a register of QUESTIONS, not of work.** A row is a thing only he can settle.
 2. **Every row carries what it BLOCKS and what it costs to leave open.** "Waiting on the owner"
-   is not a status, it is a bill.
+is not a status, it is a bill.
 3. **Rows expire, and expiring one is a real outcome.** `close --stale` records that a question
-   stopped mattering, with the reason — different from answering it, and it must not read the same.
+stopped mattering, with the reason — different from answering it, and it must not read the same.
+
+4. **A dismissed gate is not a supersede.** When the ruling gate returns FOUND because of a known
+false positive — prose quoting the open question, not a ruling — the row records
+`--gate-false-positive` with its own reason: *the gate was wrong*, not *the owner changed his
+mind* (`--supersedes`). The two records must never be written into each other's field.
 
 Before a row is written, the ruling gate checks whether an owner ruling already exists; a found
 ruling refuses the question. Sweeping is the Producer's job and cannot be a script: deciding
 whether a message answered a question is a judgement. This file guarantees that once swept, the
-result survives the session.
-"""
+result survives the session."""
 from __future__ import annotations
 
 import argparse
@@ -37,6 +41,13 @@ STATE = paths.UNANSWERED_STATE
 PAGE = paths.UNANSWERED_PAGE
 
 PRIORITY = {"P0": "🔴", "P1": "🟠", "P2": "🟡", "P3": "🟢"}
+
+QUOTED_PHRASE = re.compile(r"«([^«»]*)»|\"([^\"]*)\"")
+
+
+def quotes_him(reason: str) -> bool:
+    return any(len((m.group(1) or m.group(2) or "").strip()) >= 2
+               for m in QUOTED_PHRASE.finditer(reason or ""))
 
 
 def now() -> str:
@@ -74,24 +85,41 @@ def _gate_warning(result: ruling_gate.GateResult) -> str:
 def command_add(args: argparse.Namespace) -> int:
     supersedes = bool(getattr(args, "supersedes", False))
     supersedes_reason = getattr(args, "supersedes_reason", None) or ""
+    false_positive = bool(getattr(args, "gate_false_positive", False))
+    false_positive_reason = getattr(args, "gate_false_positive_reason", None) or ""
+    if supersedes and false_positive:
+        sys.stdout.write("--supersedes and --gate-false-positive are mutually exclusive: "
+                         "a revisit and a dismissed gate are different records\n")
+        return 2
     if supersedes and not supersedes_reason.strip():
         sys.stdout.write("--supersedes requires a non-empty --supersedes-reason/--reason\n")
         return 2
     if not supersedes and supersedes_reason.strip():
         sys.stdout.write("--supersedes-reason/--reason requires --supersedes\n")
         return 2
+    if false_positive and not false_positive_reason.strip():
+        sys.stdout.write("--gate-false-positive requires a non-empty --gate-false-positive-reason\n")
+        return 2
+    if not false_positive and false_positive_reason.strip():
+        sys.stdout.write("--gate-false-positive-reason requires --gate-false-positive\n")
+        return 2
 
     gate = ruling_gate.check_ruling(text=args.question, repo_path=PROJECT)
-    if gate.status == "FOUND" and not supersedes:
+    if false_positive and gate.status != "FOUND":
+        sys.stdout.write("--gate-false-positive applies only when the ruling gate returned FOUND "
+                         f"(status={gate.status}); nothing was recorded\n")
+        return 2
+    if gate.status == "FOUND" and not supersedes and not false_positive:
         sys.stdout.write("Question refused: an existing owner ruling was found; nothing was recorded.\n")
         sys.stdout.write(ruling_gate.format_report(gate) + "\n")
         return 1
 
     with state_io.locked(STATE):
-        return _add_locked(args, gate, supersedes, supersedes_reason)
+        return _add_locked(args, gate, supersedes, supersedes_reason,
+                           false_positive, false_positive_reason)
 
 
-def _add_locked(args, gate, supersedes, supersedes_reason) -> int:
+def _add_locked(args, gate, supersedes, supersedes_reason, false_positive, false_positive_reason) -> int:
     state = load()
     row = {
         "id": next_id(state["rows"]),
@@ -110,12 +138,17 @@ def _add_locked(args, gate, supersedes, supersedes_reason) -> int:
         ],
         "supersedes": supersedes,
         "supersedes_reason": supersedes_reason,
+        "gate_false_positive": false_positive,
+        "gate_false_positive_reason": false_positive_reason,
     }
     state["rows"].append(row)
     save(state)
     render()
     if gate.status in {"ERROR", "UNCHECKED"}:
         sys.stdout.write(_gate_warning(gate) + "\n")
+    elif false_positive:
+        sys.stdout.write("RULING GATE FOUND dismissed by --gate-false-positive: "
+                         f"{false_positive_reason}\n")
     elif supersedes:
         sys.stdout.write(f"RULING GATE FOUND overridden by --supersedes: {supersedes_reason}\n")
     sys.stdout.write(f"{row['id']} open ({row['priority']}): {row['question'][:80]}\n")
@@ -133,9 +166,17 @@ def _close_locked(args: argparse.Namespace) -> int:
     if row is None:
         sys.stdout.write(f"no such row: {args.id}\n")
         return 1
+    reason = args.reason or ""
+    quoted = quotes_him(reason)
+    if not args.stale and not quoted:
+        sys.stdout.write("refused: an answered close needs his own words in --reason - quote him "
+                         "(«…» or \"…\") and say what it settles, or record the question as no longer "
+                         "relevant with --stale\n")
+        return 1
     row["status"] = "stale" if args.stale else "answered"
     row["closed_at"] = now()
-    row["reason"] = args.reason or ""
+    row["reason"] = reason
+    row["inferred"] = not quoted
     save(state)
     render()
     sys.stdout.write(f"{row['id']} -> {row['status']}\n")
@@ -183,6 +224,9 @@ def render() -> None:
             if row.get("supersedes"):
                 reason = cell(row.get("supersedes_reason") or t("unanswered.no_reason"))
                 question += f"<br>⚠️ **Supersedes:** {reason}"
+            if row.get("gate_false_positive"):
+                reason = cell(row.get("gate_false_positive_reason") or t("unanswered.no_reason"))
+                question += f"<br>⚠️ **{t('unanswered.gate_false_positive', reason=reason)}**"
             if row.get("ruling_gate") in {"ERROR", "UNCHECKED"}:
                 question += f"<br>⚠️ **RULING GATE ERROR / UNCHECKED:** {t('unanswered.gate_unchecked')}"
             out.append(f"| {mark} | {row['id']} | {question} | {cell(row['blocks']) or '—'} | "
@@ -194,7 +238,12 @@ def render() -> None:
         out += ["", t("unanswered.recent_closed", total=len(closed)), "", t("unanswered.closed_columns"),
                 "|---|---|---|---|"]
         for row in closed[-5:]:
-            word = t("unanswered.answered") if row["status"] == "answered" else t("unanswered.stale")
+            if row["status"] == "answered":
+                word = t("unanswered.answered")
+            elif row.get("inferred"):
+                word = t("unanswered.stale_inferred")
+            else:
+                word = t("unanswered.stale")
             out.append(f"| {row['id']} | {cell(row['question'])[:110]} | {word} | "
                        f"{cell(row.get('reason') or '') or '—'} |")
 
@@ -225,6 +274,11 @@ def main(argv: list[str] | None = None) -> int:
                      help="allow a new question despite a prior ruling; requires a reason")
     add.add_argument("--supersedes-reason", "--reason", dest="supersedes_reason",
                      help="mandatory reason explaining why the prior ruling is being revisited")
+    add.add_argument("--gate-false-positive", action="store_true",
+                     help="dismiss a FOUND ruling-gate result as a false positive (prose quoting the "
+                          "question, not a ruling); requires its own reason; not a supersede")
+    add.add_argument("--gate-false-positive-reason", dest="gate_false_positive_reason",
+                     help="mandatory: why the found match is not a real ruling; quote the false match")
     add.set_defaults(func=command_add)
 
     close = sub.add_parser("close", help="he answered it, or it stopped mattering")
@@ -232,7 +286,8 @@ def main(argv: list[str] | None = None) -> int:
     close.add_argument("--stale", action="store_true",
                        help="closed as no longer relevant rather than answered — a real outcome, "
                             "and it must not read the same as an answer")
-    close.add_argument("--reason")
+    close.add_argument("--reason",
+                       help="why it is closed; an answered close must quote his words («…» or \"…\")")
     close.set_defaults(func=command_close)
 
     listing = sub.add_parser("list", help="what is still waiting on him")

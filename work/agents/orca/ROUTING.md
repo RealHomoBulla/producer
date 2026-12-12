@@ -1,4 +1,4 @@
-﻿# Model routing
+# Model routing
 
 This page records generic launch forms, quality calibration, cost shape, and credential locations. Availability changes: probe the chosen route before launching and read its visible model identity after startup. Do not treat a listed route or an old quota reading as proof that it works now.
 
@@ -94,8 +94,7 @@ Secrets remain outside the repository and never appear in logs, reports, screens
 - Provider-owned stores stay in their normal locations: Codex `~/.codex/`, Claude `~/.claude/`, Gemini/AGY `~/.gemini/`, and GitHub CLI `~/.config/gh/`. Authenticate through each provider's own tool.
 - A key in the process environment does not prove it reaches a new terminal. Verify the route with a probe, without printing the value.
 
+## Seat names used by the method pages
 
-
-
-
-
+`<seat>` and `<model>` in briefs and leads are your `[[roster]]` names. Lead seats are `lead-<lane>`, tester seats
+`opus-tester` / `fable-tester` (or rename and keep the role page), day-batch seats come from `[day_batch]`.

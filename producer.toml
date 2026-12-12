@@ -35,6 +35,7 @@ producer_title = "Producer"
 producer_command = "claude --model claude-opus-5-5 --effort high"
 bootstrap_prompt = "You are the Producer. Read work/agents/orca/START_PROMPT.md in full, then continue. Run `python tools/guardian.py autonomy status` for the autonomy mode."
 ignore_titles = ["Blitz"]      # the owner's own tabs: never counted, typed into or closed
+disk_lane_warn_below_gb = 20   # warn below this much free space on the drive that holds lane worktrees
 recover_minutes = 30           # a limited route is retried this long after the limit (or at its parsed reset time)
 wake_delay_seconds = 120       # the alarm wakes a limited seat this long after its parsed reset time
 sleep_retry_minutes = 30       # reset time unreadable -> retry this often
@@ -110,6 +111,24 @@ max_workers = 4          # live Worker tabs of this project (Producer, Blitz and
 min_free_ram_gb = 2.0    # available RAM below this -> busy
 max_load = 85            # whole-machine CPU % above this -> busy
 
+# Levels for `python tools/load_mode.py day|night|quiet|full|release` (it rewrites [limits] max_load only).
+# `quiet` and `full` hold against later day/night calls until `release`.
+[load_modes]
+day = 85
+night = 90
+quiet = 30
+full = 100
+
+# Lead lanes (optional): a lead is a roster seat that queues, accepts and reports the work of one lane; the Guardian
+# launches the children. Uncomment and fill in, after adding a `[[roster]]` row with that seat name.
+# [[leads]]
+# name = "<lane>"
+# seat = "<seat>"
+# zones = ["docs/**"]          # required: the paths this lane owns
+# share = { "<seat>" = 1 }     # how many of each worker seat the lane may hold (lead seats excluded)
+# max_unaccepted = 6
+# batch_max_hours = 3.0
+
 # Remote Control (opt-in, off by default): the Guardian types `/remote-control` ONCE into each Claude Code tab whose title
 # starts with one of `titles` (the bound Producer always qualifies), so the owner gets the session link in the Claude app.
 # Needs a claude.ai login (a Producer route with keys = true is skipped); a tab that never shows `/rc` is reported, not retried.
@@ -118,6 +137,7 @@ enabled = false
 titles = ["Producer", "Blitz"]
 
 # The wanted worker seats; the Producer launches them, the Guardian only counts and reminds (count = 0 switches a seat off).
+# `vibe_composer = true` on a Mistral Vibe seat lets the Guardian recognise its input line.
 [[roster]]
 name = "sonnet"
 title_prefix = "Sonnet"
@@ -129,3 +149,27 @@ name = "deepseek"
 title_prefix = "DS"
 count = 2
 command = "opencode --model opencode-go/deepseek-v4.1-flash"
+
+# The status digest (keyword in OWNER_SHORTHANDS.md) runs this command for its progress block; "" = none.
+[status]
+progress_command = ""
+
+# Optional quota pools: each command prints the USED percent (or JSON {"used_pct":..,"resets_at":..}).
+# Logged by `python tools/usage_log.py tick`, shown by `python tools/pool_burn.py table`.
+# [[usage.pools]]
+# name = "<pool>"
+# command = "<command that prints the used percent>"
+
+# Optional night mode: seat counts per mode (tools/claude_night.py; `load_mode.py day|night` applies them too), the pace of
+# one subscription pool's week (tools/claude_pace.py) and the morning prompt (tools/morning_alarm.py).
+# [night]
+# pool = "<pool>"
+# [night.day]
+# "<seat>" = 1
+# [night.night]
+# "<seat>" = 3
+
+# Optional day batch rhythm (tools/day_batch.py): roster seat names.
+[day_batch]
+judge_seat = "sonnet"
+build_seats = ["deepseek"]

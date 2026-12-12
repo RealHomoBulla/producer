@@ -30,6 +30,7 @@ from pathlib import Path
 
 import orca_cli
 import paths
+import worker
 
 PROJECT = paths.PROJECT
 
@@ -97,6 +98,25 @@ FAMILIES = {
     "gemini": "gemini",
 }
 
+# Route models can name families no trailer has used yet. Kept OUT of FAMILIES on purpose: that dict
+# decides which commits enter the review queue, and adding a family there would re-batch old history.
+MODEL_FAMILIES = dict(FAMILIES, kimi="kimi", glm="glm")
+
+# The Producer's own commits follow these subject shapes; its seat is not in the worker launch ledger,
+# so a Claude trailer on one of them is expected and must not be reported as a Worker contradiction.
+PRODUCER_COMMIT_RE = re.compile(
+    r"^(producer gen\b|handover:|todo:|start prompt:|registers:|brief, roadmap:)", re.IGNORECASE)
+
+# The launch ledger `tools/worker.py` appends to, and how far before a commit a seat is still a
+# plausible author. A trailer is checked against this, never against a guess: see `launch_note`.
+LAUNCH_LEDGER = PROJECT / ".runtime" / "worker-launches.jsonl"
+LAUNCH_WINDOW = 4 * 3600
+
+# A commit message that names its Orca task is linked to that launch row: the seat's own delivery
+# commit says which assignment it is. Only then can the ledger say something stronger than "a launch
+# happened nearby" — and only when that row also records the trailer `worker.py` told the seat to use.
+TASK_ID_RE = re.compile(r"\btask_[0-9a-f]{12}\b")
+
 # Preference order for the automatic reviewer pick, best-calibrated first. Availability is never
 # assumed from this list — the live meter is the authority, and `open` prints the choice so a
 # Producer can override it with `--reviewer` when a channel is down.
@@ -120,6 +140,8 @@ ORCA_AGENT = {
     "codex-sol": ("codex", None),
     "gemini": ("antigravity", None),
     "deepseek": ("opencode", None),
+    # A `[review] reviewers` entry may name a SEAT, not only a family (`deepseek-api`).
+    "deepseek-api": ("opencode", None),
     "space-bunny": ("opencode", None),
     "muse": ("muse", None),
     "mimo": ("opencode", None),
@@ -171,6 +193,285 @@ def _head_exists() -> bool:
     return done.returncode == 0
 
 
+def route_models() -> dict[str, str]:
+    """route -> the model its command really runs, from `producer.toml`.
+
+    Producer routes and `[[roster]]` seats both count: what matters is the `--model` (or codex `-m`)
+    the seat was started with, never the trailer the CLI writes.
+    """
+    path = PROJECT / "producer.toml"
+    try:
+        import tomllib
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, ImportError):  # no config / no tomllib = "no launches known", not an error
+        return {}
+    out: dict[str, str] = {}
+    for key in ("producer_routes", "roster"):
+        for row in config.get(key, []) or []:
+            name = str(row.get("name") or "").strip()
+            command = str(row.get("command") or "")
+            match = (re.search(r"--model\s+([A-Za-z0-9._/\-]+)", command)
+                     or re.search(r"(?:^|\s)-m\s+([A-Za-z0-9._/\-]+)", command))
+            if not name:
+                continue
+            if match:
+                out[name] = match.group(1)
+                continue
+            # An OpenCode seat pins its model in its own folder; read it there, never guess.
+            pinned = worker.opencode_seat_model(command, PROJECT)
+            if pinned:
+                out[name] = pinned
+    return out
+
+
+def launches() -> list[dict]:
+    """The launch ledger as rows with a parsed time; `[]` when no launch has ever been recorded."""
+    out: list[dict] = []
+    try:
+        lines = LAUNCH_LEDGER.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or not row.get("ok", True):
+            continue
+        try:
+            when = datetime.fromisoformat(str(row.get("at", "")).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            continue
+        out.append({"at": when, "route": str(row.get("route") or ""), "handle": str(row.get("handle") or ""),
+                    "task": str(row.get("task") or ""), "title": str(row.get("title") or ""),
+                    "trailer": str(row.get("trailer") or "").strip()})
+    return out
+
+
+def live_launches(when: datetime, ledger: list[dict] | None = None,
+                  window: int = LAUNCH_WINDOW) -> list[dict]:
+    """The last launch of each route inside `[when - window, when]` — the seats that could have written it."""
+    rows = launches() if ledger is None else ledger
+    latest: dict[str, dict] = {}
+    for row in rows:
+        delta = (when - row["at"]).total_seconds()
+        if delta < 0 or delta > window:
+            continue
+        seen = latest.get(row["route"])
+        if seen is None or row["at"] > seen["at"]:
+            latest[row["route"]] = row
+    return list(latest.values())
+
+
+def _when(value: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def model_family(model: str) -> str:
+    """The family behind a MODEL ID (`deepseek-v4.1-flash`), not behind a trailer."""
+    low = (model or "").lower()
+    for key in sorted(MODEL_FAMILIES, key=len, reverse=True):
+        if key in low:
+            return MODEL_FAMILIES[key]
+    return "other" if low else "other"
+
+
+_COMMAND_MODEL_RES = (re.compile(r"--model\s+([A-Za-z0-9._/\-]+)"),
+                      re.compile(r"(?:^|\s)-m\s+([A-Za-z0-9._/\-]+)"),
+                      re.compile(r"VIBE_ACTIVE_MODEL=([A-Za-z0-9._/\-]+)"))
+
+
+def _command_model(command: str) -> str:
+    """The model a seat's command really runs, or "" — never a guess."""
+    for pattern in _COMMAND_MODEL_RES:
+        match = pattern.search(command or "")
+        if match:
+            return match.group(1)
+    return ""
+
+
+_SEAT_FOLDER_RE = re.compile(r"tools/opencode_seats/([A-Za-z0-9._\-]+)")
+
+
+def _seat_pinned_model(command: str) -> str:
+    r"""The model an OpenCode seat pins in its own `opencode.json`, or "" — never a guess."""
+    match = _SEAT_FOLDER_RE.search(command or "")
+    if not match:
+        return ""
+    try:
+        config = json.loads((PROJECT / "tools" / "opencode_seats" / match.group(1) / "opencode.json")
+                            .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(config, dict):
+        return ""
+    pinned = config.get("model")
+    if not isinstance(pinned, str) or "/" not in pinned:
+        return ""
+    provider, alias = pinned.split("/", 1)
+    providers = config.get("provider")
+    models = providers.get(provider) if isinstance(providers, dict) else None
+    models = models.get("models") if isinstance(models, dict) else None
+    entry = models.get(alias) if isinstance(models, dict) else None
+    if not isinstance(entry, dict):
+        return alias  # no provider block: the alias itself is the CLI's model id
+    for key in ("id", "name"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def roster_seats() -> list[dict]:
+    """Every `[[roster]]` seat as `{name, family, model, open, count}`.
+
+    `open` is the Producer's own count: a seat at `count = 0` is one nobody will launch. The family
+    comes from the model the command runs, so a seat is classified by what it would run, not by a
+    trailer. A seat whose model cannot be read stays `other` and never votes on a review family — so
+    the seat's own `opencode.json` is read last, which is where an OpenCode seat really pins its model.
+    """
+    path = PROJECT / "producer.toml"
+    try:
+        import tomllib
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, ImportError):
+        return []
+    models = route_models()
+    out: list[dict] = []
+    for row in config.get("roster", []) or []:
+        name = str(row.get("name") or "").strip()
+        if not name:
+            continue
+        command = str(row.get("command") or "")
+        model = models.get(name) or _command_model(command) or _seat_pinned_model(command)
+        try:
+            count = int(row.get("count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        out.append({"name": name, "family": model_family(model), "model": model,
+                    "open": count > 0, "count": count})
+    return out
+
+
+def dead_families(seats: list[dict] | None = None) -> dict[str, str]:
+    """Review families the roster cannot run right now: family -> why, for the whole family.
+
+    A family is dead only when EVERY seat of it is closed (`count = 0`), which is what the Producer
+    does to a pool that stopped answering. A family with no seat at all is not listed: nothing proves
+    it dead, and a stranger's config must keep its own families usable.
+    """
+    by_family: dict[str, list[dict]] = {}
+    for seat in seats if seats is not None else roster_seats():
+        family = str(seat.get("family") or "other")
+        if family == "other":
+            continue
+        by_family.setdefault(family, []).append(seat)
+    dead: dict[str, str] = {}
+    for family, family_seats in sorted(by_family.items()):
+        if not any(seat.get("open") for seat in family_seats):
+            dead[family] = f"all {len(family_seats)} roster seat(s) closed (count = 0)"
+    return dead
+
+
+def reviewer_family(entry: str) -> str:
+    """The model family behind one `[review] reviewers` entry: a family name, or a SEAT read from its model.
+
+    An entry is normally a family (`deepseek`). It may also name a seat (`deepseek-api`), and then the
+    family is the one that seat's own pinned model runs — never the vendor word in its name. The gate's
+    whole value is that this label is honest: `deepseek-api` pins `deepseek-v4-1-flash-1017`
+    (`tools/opencode_seats/seat-config/opencode.json`), so it is a DeepSeek seat and can no more fill
+    the independent slot of a DeepSeek batch than a DeepSeek worker could. `other` means nothing proves a
+    family, which keeps the entry out of the pick instead of freeing it.
+    """
+    name = str(entry or "").strip()
+    if not name:
+        return "other"
+    if name in FAMILIES.values():
+        return name
+    for seat in roster_seats():
+        if str(seat.get("name")) == name:
+            family = str(seat.get("family") or "other")
+            return family if family != "other" else family_of(name)
+    return family_of(name)
+
+
+def launch_note(trailer: str, at: str, ledger: list[dict] | None = None,
+                models: dict[str, str] | None = None, agent_untrailered: bool = False,
+                text: str = "") -> str:
+    """What the launch ledger says about this trailer, or "" when it can say nothing.
+
+    Three dishonest shapes are reported instead of trusted:
+      * a commit that names its own `task_<id>` and whose trailer differs from the trailer `worker.py`
+        told that task's seat to use — an authoritative mismatch, the commit's own evidence;
+      * a trailer whose family no WORKER route launched in the window ran, with no such link — a
+        CORRELATION ONLY note: the ledger proves a launch happened, never who wrote this commit, so it
+        must not read as a proven model mislabel;
+      * a commit with no trailer that the message itself proves is agent work (``agent_untrailered``).
+    The note never claims to know WHICH seat wrote the commit: several run at once and a commit
+    records no handle, so it states what was launched and what the trailer says.
+    """
+    when = _when(at)
+    if when is None:
+        return ""
+    rows = launches() if ledger is None else ledger
+    live = live_launches(when, rows)
+    if not live:
+        return ""
+    known = route_models() if models is None else models
+    seats = ", ".join(f"{row['route']} ran {known.get(row['route'], '(model not in producer.toml)')}"
+                      for row in sorted(live, key=lambda r: r["route"]))
+    if not trailer.strip():
+        if not agent_untrailered:
+            return ""  # an ordinary no-trailer commit may be the owner's; only proven agent work is named
+        return f"no trailer; Worker seats launched in the preceding {LAUNCH_WINDOW // 3600} h: {seats}"
+    family = family_of(trailer)
+    if family in ("human", "other"):
+        return ""
+    ran = {model_family(known.get(row["route"], "")) for row in live}
+    if family in ran:
+        return ""
+    # The commit's own task citation is the one link strong enough to call a contradiction: `worker.py`
+    # records in the row the exact trailer the seat was told to use (`worker.py:642`).
+    cited = set(TASK_ID_RE.findall(text or ""))
+    linked = [row for row in rows if row.get("task") in cited
+              and 0 <= (when - row["at"]).total_seconds() <= LAUNCH_WINDOW]
+    mismatched = [row for row in linked
+                  if row.get("trailer") and family_of(row["trailer"]) not in ("human", "other")
+                  and family_of(row["trailer"]) != family]
+    if not mismatched:
+        if any(family_of(row["trailer"]) == family for row in linked if row.get("trailer")):
+            return ""  # the seat this commit names was told exactly this trailer: nothing to report
+        return (f"correlation only: trailer names {family}, and no Worker seat launched in the preceding "
+                f"{LAUNCH_WINDOW // 3600} h ran {family} ({seats}); the launch ledger records no author, "
+                f"so this does not prove a wrong model and names no Producer")
+    row = sorted(mismatched, key=lambda r: r["route"])[0]
+    model = known.get(row["route"], "(model not in producer.toml)")
+    return (f"trailer names {family}, but the commit cites {row['task']}, whose launch "
+            f"({row['route']}) was told to use '{row['trailer']}' ({model})")
+
+
+def attribution_counts(rows: list[dict]) -> dict[str, int]:
+    """How many rows are a proven mismatch, a correlation only, or untrailered while a seat was live."""
+    out = {"contradicted": 0, "correlation": 0, "no-trailer": 0, "trusted": 0}
+    for row in rows:
+        note = row.get("attribution") or ""
+        if not note:
+            continue
+        if note.startswith("no trailer"):
+            out["no-trailer"] += 1
+        elif note.startswith("correlation only"):
+            out["correlation"] += 1
+        else:
+            out["contradicted"] += 1
+    return out
+
+
 def family_of(trailer: str) -> str:
     """The model family behind a `Co-Authored-By` value, or `human` when there is no trailer.
 
@@ -182,6 +483,61 @@ def family_of(trailer: str) -> str:
         if key in low:
             return FAMILIES[key]
     return "human" if not trailer.strip() else "other"
+
+
+def coauthored_fallback(message: str) -> list[str]:
+    r"""Raw Co-Authored-By lines Git's trailer parser could not accept."""
+    return [match.group(1).strip() for match in re.finditer(
+        r"^Co-Authored-By:\s*(\S[^\r\n]*)$", message, re.IGNORECASE | re.MULTILINE)
+        if match.group(1).strip()]
+
+
+_MODEL_MARKER_LABELS = (
+    "authored-by", "written-by", "generated-by", "made-by", "signed-off-by",
+    "model-name", "model", "assistant", "agent", "powered-by",
+)
+_MODEL_MARKER_LINE = re.compile(
+    r"^\s*(?:(?P<label>" + "|".join(re.escape(label) for label in _MODEL_MARKER_LABELS)
+    + r")\s*:|generated\s+by)\s*(?P<value>\S[^\r\n]*)$",
+    re.IGNORECASE | re.MULTILINE)
+
+
+def model_markers(message: str) -> list[str]:
+    r"""Model names the message body states in trailer shape, in message order."""
+    out: list[str] = []
+    for match in _MODEL_MARKER_LINE.finditer(message):
+        value = match.group("value").strip().rstrip(".")
+        if value and family_of(value) not in ("human", "other") and value not in out:
+            out.append(value)
+    return out
+
+
+def trailer_families(trailer: str) -> list[str]:
+    """Every family a `Co-Authored-By` block names, one per trailer line, first line first.
+
+    `%(trailers:key=Co-Authored-By,valueonly)` prints one value per line, so a cherry-picked or merged
+    commit carries the author's trailer AND the trailer of the commit it was based on. Counting only
+    the longest key found in the joined block filed such a commit under one family, and the review
+    gate could then hand the batch to a family that wrote part of it. Order is kept (the first line is
+    the Worker that wrote the commit) and repeats collapse.
+    """
+    out: list[str] = []
+    for line in trailer.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        family = family_of(line)
+        if family not in out:
+            out.append(family)
+    return out or [family_of(trailer)]
+
+
+def row_families(row: dict) -> list[str]:
+    """Every author family of one commit row; rows written before `families` existed carry only `family`."""
+    families = row.get("families")
+    if families:
+        return [str(family) for family in families]
+    return [str(row["family"])]
 
 
 def classify_untrailered(sha: str, subject: str, body: str) -> tuple[str, str] | None:
@@ -197,19 +553,26 @@ def classify_untrailered(sha: str, subject: str, body: str) -> tuple[str, str] |
     return None
 
 
-def commits(limit: int = 400) -> list[dict]:
-    """The ledger, derived from `git log` every time. Oldest first."""
+def commits(limit: int = 400, *, revs: list[str] | None = None, attribution: bool = True) -> list[dict]:
+    """The ledger, derived from `git log` every time. Oldest first.
+
+    `revs` narrows the walk (a range such as `<sha>^..HEAD`, or `--since=…`); `attribution=False` skips
+    the launch-ledger cross-check (`launch_note`), which is ~90 % of the cost and is only shown by `status`
+    and the journal — a scope read over thousands of commits does not need it.
+    """
     sep = "\x1e"
     fmt = sep.join(["%H", "%h", "%aI", "%an", "%s", "%b",
                     "%(trailers:key=Co-Authored-By,valueonly)"])
     try:
-        raw = git("log", f"-{limit}", f"--format={fmt}\x1d")
+        raw = git("log", f"-{limit}", f"--format={fmt}\x1d", *(revs or []))
     except RuntimeError as exc:
         low = str(exc).lower()
         if "does not have any commits" in low or "not a git repository" in low or "unknown revision" in low:
             return []  # an unborn branch has an empty ledger, not an error
         raise
     rows = []
+    ledger = launches() if attribution else []
+    models = route_models() if attribution else {}
     for chunk in raw.split("\x1d"):
         chunk = chunk.strip("\n")
         if not chunk.strip():
@@ -218,18 +581,38 @@ def commits(limit: int = 400) -> list[dict]:
         if len(parts) < 7:
             continue
         sha, short, at, author, subject = parts[:5]
-        trailer = parts[-1].replace("\n", " ").strip()
+        # The trailer block is one value per line; the FIRST line is the Worker that wrote the commit,
+        # the rest are the trailers of the commits it was cherry-picked or merged from. Keep them apart
+        # so a multi-trailer commit is filed under every family it names, not only the longest key.
         body = sep.join(parts[5:-1])
-        family = family_of(trailer)
+        parsed_trailers = parts[-1].strip()
+        # Git's parser stays authoritative. Only when it prints nothing do the message's own lines
+        # speak: first a raw `Co-Authored-By`, then — for a message that carries neither — a model
+        # name stated in trailer shape. A hidden authorship therefore never falls through to a
+        # same-family reviewer, which was the point of the cross-model rule.
+        coauthors = parsed_trailers or "\n".join(coauthored_fallback(f"{subject}\n{body}"))
+        coauthors = coauthors or "\n".join(model_markers(f"{subject}\n{body}"))
+        families = trailer_families(coauthors)
+        trailer = next((line.strip() for line in coauthors.splitlines() if line.strip()), "")
+        family = families[0]
         model = trailer.split("<")[0].strip() or "(none)"
         if family == "human":
             hit = classify_untrailered(sha, subject, body)
             if hit is not None:
                 family, why = hit
+                families = [family]
                 model = f"(unattributed: {why})"
+        if not attribution or family in ("human", "other") or PRODUCER_COMMIT_RE.match(subject):
+            note = ""
+        elif family == "unattributed":
+            note = launch_note(trailer, at, ledger, models, agent_untrailered=True)
+        else:
+            note = launch_note(trailer, at, ledger, models, text=f"{subject}\n{body}")
         rows.append({
             "sha": sha, "short": short, "at": at, "author": author, "subject": subject,
-            "model": model, "family": family,
+            "model": model, "family": family, "families": families,
+            "attribution": note,
+            "task": next(iter(TASK_ID_RE.findall(f"{subject}\n{body}")), ""),
         })
     rows.reverse()
     return rows
@@ -284,29 +667,131 @@ def reviewed_shas(state: dict) -> set[str]:
     return out
 
 
-def unreviewed(state: dict) -> list[dict]:
-    """Agent-written commits not yet inside any batch, oldest first.
+NON_PRODUCT_PREFIXES = ("work/", ".runtime/", "docs/")
 
-    `unattributed` rows (untrailered commits with explicit agent evidence) ARE queued: unknown
-    family is not unknown authorship. The owner's own commits are counted but never queued.
+
+def non_product_prefixes() -> tuple[str, ...]:
+    value = paths._section("review").get("non_product")
+    if isinstance(value, (list, tuple)) and value:
+        return tuple(str(item) for item in value if str(item).strip())
+    return NON_PRODUCT_PREFIXES
+
+
+def is_product_path(path: str, prefixes: tuple[str, ...] | None = None) -> bool:
+    path = path.replace("\\", "/")
+    if path.startswith("./"):
+        path = path[2:]
+    if "/" not in path and path.lower().endswith(".md"):
+        return False
+    return not any(path.startswith(prefix) for prefix in (prefixes or non_product_prefixes()))
+
+
+def changed_paths(shas: list[str]) -> dict[str, list[str]]:
+    r"""Every path each commit touches (a merge: against its first parent), from ONE `git log --stdin`."""
+    wanted = [sha for sha in dict.fromkeys(shas) if re.fullmatch(r"[0-9a-f]{40}", str(sha))]
+    if not wanted:
+        return {}
+    return git_files(["--name-only"], stdin=wanted)
+
+
+MERGE_DIFF = "--diff-merges=dense-combined"
+
+
+def git_files(fmt: list[str], *, stdin: list[str] | None = None,
+              revs: list[str] | None = None) -> dict[str, list[str]]:
+    """{sha: raw diff lines} of `git log <fmt>` for non-merges; a merge always answers `--name-only` lines
+    of its own (combined) change — git prints no combined `--numstat`, it falls back to the first parent."""
+    out: dict[str, list[str]] = {}
+    for kind, diff, shape in (("--no-merges", "--diff-merges=off", fmt),
+                              ("--merges", MERGE_DIFF, ["--name-only"])):
+        args = ["git", "-C", str(PROJECT), "-c", "core.quotepath=off", "log", kind, "--format=%x1e%H",
+                *shape, "--no-renames", diff]
+        args += ["--no-walk=unsorted", "--stdin"] if stdin is not None else list(revs or ["HEAD"])
+        done = subprocess.run(args, input=("\n".join(stdin) + "\n") if stdin is not None else None,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              creationflags=NO_WINDOW)
+        if done.returncode != 0:
+            continue
+        for chunk in done.stdout.split("\x1e"):
+            lines = [line for line in chunk.splitlines() if line.strip()]
+            if lines and re.fullmatch(r"[0-9a-f]{40}", lines[0].strip()):
+                out[lines[0].strip()] = [line for line in lines[1:]]
+    return out
+
+
+def is_product_commit(files: list[str] | None, prefixes: tuple[str, ...] | None = None) -> bool:
+    """`None` (paths unknown) counts as product: the gate fails toward review, never toward silence."""
+    if files is None:
+        return True
+    prefixes = prefixes or non_product_prefixes()
+    return any(is_product_path(path, prefixes) for path in files)
+
+
+def gate_from() -> str:
+    """`producer.toml [review] gate_from`: the first commit (inclusive) the live gate scopes, or "".
+
+    It is NOT a baseline that zeroes history: every commit before it stays in the debt register
+    (`python tools/review_risk.py debt`), with its own queued / verdict / fix-verified state.
     """
-    seen = reviewed_shas(state)
-    rows = commits()
+    return str(paths._section("review").get("gate_from") or "").strip()
+
+
+def scope_rows(state: dict, *, attribution: bool = False) -> list[dict]:
+    r"""Every commit the live gate is responsible for, oldest first — never a fixed-size window."""
     base = (state.get("baseline") or {}).get("sha")
     if base:
+        rows = commits()
         if base not in {row["sha"] for row in rows}:
             rows = _commits_covering(base)
         shas = [row["sha"] for row in rows]
         if base not in shas:  # pragma: no cover
             raise BaselineOutsideHistory(f"baseline {base[:12]} is not in this git history")
-        rows = rows[shas.index(base) + 1:]
-    return [c for c in rows if c["sha"] not in seen and c["family"] not in ("human", "other")]
+        return rows[shas.index(base) + 1:]
+    start = gate_from()
+    if not start:
+        return commits(limit=_HISTORY_READ_CAP, attribution=attribution)
+    try:
+        sha = git("rev-parse", "--verify", f"{start}^{{commit}}").strip()
+    except RuntimeError as exc:
+        raise BaselineOutsideHistory(f"[review] gate_from {start[:12]} is not in this git history; "
+                                     "refusing to fall back to a window") from exc
+    try:
+        git("rev-parse", "--verify", f"{sha}^")
+        revs = [f"{sha}^..HEAD"]
+    except RuntimeError:
+        revs = ["HEAD"]  # the root commit: everything is in scope
+    return commits(limit=_HISTORY_READ_CAP, revs=revs, attribution=attribution)
 
 
-def independent_reviewer_families(rows: list[dict]) -> tuple[str, ...]:
-    """Every configured reviewer family that did not author this batch."""
-    wrote = {str(row["family"]) for row in rows}
-    return tuple(family for family in preference() if family not in wrote)
+def unreviewed(state: dict) -> list[dict]:
+    r"""Agent-written PRODUCT commits not yet inside any batch, oldest first."""
+    seen = reviewed_shas(state)
+    rows = [c for c in scope_rows(state) if c["sha"] not in seen and c["family"] not in ("human", "other")]
+    files = changed_paths([c["sha"] for c in rows])
+    prefixes = non_product_prefixes()
+    return [c for c in rows if is_product_commit(files.get(c["sha"]), prefixes)]
+
+
+def independent_reviewer_choices(rows: list[dict]) -> tuple[str, ...]:
+    """Every configured reviewer entry whose FAMILY authored no part of this batch, preference order.
+
+    A cherry-picked commit names two families: the author's and the one it was based on. Both wrote
+    code in this batch, so both are excluded — otherwise the gate can pick the family that wrote it.
+
+    One entry per family: `deepseek` and `deepseek-api` are the same family (both run
+    `deepseek-v4-1-flash-1017`), and listing both would offer the batch a "second" reviewer that is the
+    author's own model under another name.
+    """
+    wrote = {family for row in rows for family in row_families(row)}
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in preference():
+        family = reviewer_family(entry)
+        if family in wrote or family in seen:
+            continue
+        seen.add(family)
+        out.append(entry)
+    return tuple(out)
 
 
 def _batch_author_families(batch: dict) -> set[str]:
@@ -317,69 +802,91 @@ def _batch_author_families(batch: dict) -> set[str]:
 
 
 def _reviewer_family(reviewer_name: str) -> str:
-    candidate = str(reviewer_name or "").strip()
-    if candidate in preference() or candidate in FAMILIES.values():
-        return candidate
-    return family_of(candidate)
+    return reviewer_family(reviewer_name)
 
 
 def pick_reviewer(rows: list[dict], override: str | None = None,
-                  require_independent: bool = False) -> tuple[str, str]:
-    """Choose the reviewing family and say why, in one line the owner can check.
+                  require_independent: bool = False,
+                  dead: dict[str, str] | None = None) -> tuple[str, str]:
+    r"""Choose the reviewing entry and say why, in one line the owner can check.
 
-    A family that did not write the batch is always preferred. When there is none (one
-    subscription, or every configured family wrote part of it) the gate is NOT skipped: the batch
-    goes to the family that wrote the least of it, in a FRESH session, and is marked
-    `SAME-FAMILY (weaker)` everywhere it is recorded. `require_independent` refuses instead, for a
-    project that prefers no review to a weaker one.
-    """
+    `dead` is `dead_families()`: a family the roster cannot run right now (all its seats `count = 0`).
+    Omitted, nothing is filtered — a project that has not said which pools answer keeps the plain
+    family-independence pick."""
     pref = preference()
+    dead = dict(dead or {})
+    pref_families = {reviewer_family(entry) for entry in pref}
     wrote: dict[str, int] = {}
     for row in rows:
-        wrote[row["family"]] = wrote.get(row["family"], 0) + 1
-    independent = independent_reviewer_families(rows)
-    stake = {family: count for family, count in wrote.items() if family in pref}
+        for family in row_families(row):
+            wrote[family] = wrote.get(family, 0) + 1
+    independent = independent_reviewer_choices(rows)
+    stake = {family: count for family, count in wrote.items() if family in pref_families}
+    # A multi-trailer commit counts once per family it names, so the share is reported against the
+    # family counts, not against the commit count (equal for an ordinary single-trailer batch).
+    total = sum(wrote.values()) or len(rows)
     if override:
-        if independent and override not in independent:
+        family = reviewer_family(override)
+        named = override if override == family else f"{override} ({family})"
+        if independent and family not in {reviewer_family(entry) for entry in independent}:
             raise ValueError(f"{override} authored this batch or is not an independent review family")
         if not independent:
-            if override not in pref:
+            if family not in pref_families:
                 raise ValueError(f"{override} is not a review family")
             if require_independent:
-                raise NoIndependentReviewer(_unmet_gate_text(wrote))
-            return override, _same_family_why(override, stake, len(rows), chosen=True)
+                raise NoIndependentReviewer(_unmet_gate_text(wrote, dead))
+            return override, _same_family_why(family, stake, total, chosen=True, named=named)
         return override, "chosen by the Producer, overriding the automatic pick"
-    if not independent:
+    runnable = tuple(entry for entry in independent if reviewer_family(entry) not in dead)
+    if runnable:
+        entry = runnable[0]
+        family = reviewer_family(entry)
         if not stake:
-            return pref[0], ("no attributed authorship in this batch "
-                             f"({len(rows)} unattributed); defaulting to {pref[0]}")
-        if require_independent:
-            raise NoIndependentReviewer(_unmet_gate_text(wrote))
-        smallest = min(sorted(stake), key=lambda f: stake[f])
-        return smallest, _same_family_why(smallest, stake, len(rows))
-    family = independent[0]
-    if not stake:
-        return family, (f"{family} wrote none of this batch; authorship is unattributed, "
-                        f"so no stake comparison applies")
-    dominant = max(stake, key=lambda f: stake[f])
-    return family, f"{dominant} wrote {stake[dominant]}/{len(rows)} of this batch; " \
-                   f"{family} wrote none of it"
+            return entry, (f"{family} wrote none of this batch; authorship is unattributed, "
+                           f"so no stake comparison applies")
+        dominant = max(stake, key=lambda f: stake[f])
+        return entry, f"{dominant} wrote {stake[dominant]}/{total} of this batch; " \
+                       f"{family} wrote none of it"
+    blocked = tuple(entry for entry in independent if reviewer_family(entry) in dead)
+    if blocked:
+        entry = blocked[0]
+        family = reviewer_family(entry)
+        return entry, (f"BLOCKED: {family} wrote none of this batch, but no seat of it can run now "
+                       f"({dead[family]}); the review law keeps the independent seat and this batch waits for it — "
+                       "a same-family verdict filed now would settle the gate for the weaker answer")
+    if require_independent:
+        raise NoIndependentReviewer(_unmet_gate_text(wrote, dead))
+    usable = {family: count for family, count in stake.items() if family not in dead} or stake
+    if not usable:
+        fallback = next((entry for entry in pref if reviewer_family(entry) not in dead), pref[0])
+        return fallback, ("no attributed authorship in this batch "
+                          f"({len(rows)} unattributed); defaulting to {fallback}")
+    smallest = min(sorted(usable), key=lambda f: usable[f])
+    entry = next((e for e in pref if reviewer_family(e) == smallest), smallest)
+    return entry, _same_family_why(smallest, usable, total)
 
 
-def _same_family_why(family: str, stake: dict[str, int], total: int, chosen: bool = False) -> str:
+def _same_family_why(family: str, stake: dict[str, int], total: int, chosen: bool = False,
+                     named: str | None = None) -> str:
     share = f"{stake.get(family, 0)}/{total}"
     how = "named by the Producer" if chosen else "the family that wrote the least"
-    return (f"SAME-FAMILY (weaker): no independent family is configured or free ({how}: {family} wrote "
+    who = named or family
+    return (f"SAME-FAMILY (weaker): no independent family is left for this batch ({how}: {who} wrote "
             f"{share}). Review in a FRESH session with none of the authors' context, using a different "
             "model of the family when there is one, else the same model. A different family is better "
             "when you can get one; this is the minimum, and the gate is never skipped.")
 
 
-def _unmet_gate_text(wrote: dict[str, int]) -> str:
-    return ("cross-family review gate UNMET and independence was required: every configured reviewer family "
-            f"({', '.join(preference())}) also wrote part of this batch (authors: "
-            f"{', '.join(sorted(wrote)) or 'unattributed'}). Add a family you can run to `[review] reviewers` "
-            "in producer.toml, or drop --require-independent to take a same-family (weaker) review.")
+def _unmet_gate_text(wrote: dict[str, int], dead: dict[str, str] | None = None) -> str:
+    text = ("cross-family review gate UNMET and independence was required: every configured reviewer "
+            f"family ({', '.join(preference())}) also wrote part of this batch (authors: "
+            f"{', '.join(sorted(wrote)) or 'unattributed'}). Add a family you can run to `[review] "
+            "reviewers` in producer.toml, or drop --require-independent to take a same-family (weaker) "
+            "review.")
+    if dead:
+        text += (f" Families the roster cannot run right now: {', '.join(sorted(dead))}"
+                 " — a blocked independent family is waited for, never replaced by a same-family verdict.")
+    return text
 
 
 _ANSWER_ARTIFACT_NAME = re.compile(r"[-_]REVIEW(?:_[^/]*)?\.md$|[-_]VERDICT(?:_[^/]*)?\.md$")
@@ -593,13 +1100,26 @@ def command_status(args: argparse.Namespace) -> int:
     if baseline_error:
         sys.stdout.write(f"🔴 unreviewed count UNKNOWN — {baseline_error}\n")
     else:
-        sys.stdout.write(f"unreviewed agent commits : {len(waiting)} (gate every {BATCH})\n")
+        sys.stdout.write(f"unreviewed agent commits : {len(waiting)} (gate every {BATCH} product commits)\n")
+        start = gate_from()
+        if start and not (state.get("baseline") or {}).get("sha"):
+            sys.stdout.write(f"  scope                 : product commits of {start[:10]}^..HEAD, read whole "
+                             "(no window); older history is the debt register: "
+                             "python tools/review_risk.py debt\n")
         by_family: dict[str, int] = {}
         for row in waiting:
             by_family[row["family"]] = by_family.get(row["family"], 0) + 1
         if by_family:
             sys.stdout.write("  written by            : "
                              + ", ".join(f"{k} x{v}" for k, v in sorted(by_family.items())) + "\n")
+        all_rows = commits()
+        trust = attribution_counts(all_rows)
+        if trust["contradicted"] or trust["correlation"] or trust["no-trailer"]:
+            sys.stdout.write(f"  trailer trust         : {trust['contradicted']} proven mismatch, "
+                             f"{trust['correlation']} correlation-only (authorship unproven), "
+                             f"{trust['no-trailer']} have no trailer while a seat was live\n")
+            for row in [r for r in all_rows if r.get("attribution")][-3:]:
+                sys.stdout.write(f"    {row['short']} {row['model']}: {row['attribution']}\n")
     dispatched = [b for b in pending if (b.get("dispatch") or {}).get("ok")]
     queued = [b for b in pending if not (b.get("dispatch") or {}).get("ok")]
     run = next((str((b.get("dispatch") or {}).get("run")) for b in dispatched
@@ -616,6 +1136,23 @@ def command_status(args: argparse.Namespace) -> int:
     if queued:
         sys.stdout.write(f"  queued  : {len(queued)} awaiting dispatch; "
                          f"next {', '.join(b['id'] for b in queued[:3])}\n")
+        dead = dead_families()
+        for batch in queued:
+            family = reviewer_family(str(batch["reviewer"]))
+            if family not in dead:
+                continue
+            authors = _batch_author_families(batch)
+            live = [candidate for candidate in preference()
+                    if reviewer_family(candidate) not in dead
+                    and reviewer_family(candidate) not in authors]
+            instead = (f"open a batch a live independent family can run: python tools/commit_review.py "
+                       f"open --force --reviewer {live[0]}" if live
+                       else "no independent family can run now: the review law keeps this batch on it until a seat "
+                            "returns — a same-family verdict is the last resort, and only when no "
+                            "independent family is left")
+            sys.stdout.write(f"  🔴 PARKED  {batch['id']} -> {batch['reviewer']} ({family}) · BLOCKED: "
+                             f"{family} is dead ({dead[family]}), so this batch cannot be dispatched; "
+                             f"{instead}\n")
     closed = [b for b in state["batches"] if b["status"] != "pending"]
     if closed:
         last = closed[-1]
@@ -627,8 +1164,22 @@ def command_status(args: argparse.Namespace) -> int:
         sys.stdout.write(f"  last verdict          : {last['id']} {last['status']} "
                          f"by {who}{rate}{warn}\n")
     if len(waiting) >= BATCH and not pending:
+        seat, why = next_batch_choice(waiting)
+        if seat:
+            sys.stdout.write(f"  next batch seat       : {seat} -- {why}\n")
         sys.stdout.write("\nA review is DUE. Open it with: python tools/commit_review.py open\n")
     return 0
+
+
+def next_batch_choice(waiting: list[dict]) -> tuple[str, str]:
+    """The seat `open` would hand the next batch to, and why — the first line a Producer needs.
+
+    Read-only and never fatal: a config or roster it cannot read means no line, never a broken `status`.
+    """
+    try:
+        return pick_reviewer(waiting[:BATCH], dead=dead_families())
+    except (ValueError, OSError):
+        return "", ""
 
 
 def command_baseline(args: argparse.Namespace) -> int:
@@ -664,8 +1215,9 @@ def command_open(args: argparse.Namespace) -> int:
                          "Nothing to open (--force to open a short batch).\n")
         return 1
     rows = waiting[:args.size]
+    dead = dead_families()
     try:
-        batch = make_batch(rows, args.reviewer, require_independent=args.require_independent)
+        batch = make_batch(rows, args.reviewer, require_independent=args.require_independent, dead=dead)
     except NoIndependentReviewer as exc:
         sys.stdout.write(f"🔴 not opening a batch: {exc}\n")
         return 1
@@ -673,6 +1225,22 @@ def command_open(args: argparse.Namespace) -> int:
     save_state(state)
     render_page()
     reg = _register_brief(batch)
+    authors = set(batch["author_families"])
+    chosen = reviewer_family(batch["reviewer"])
+    skipped = [entry for entry in preference()
+               if reviewer_family(entry) in dead and reviewer_family(entry) not in authors
+               and reviewer_family(entry) != chosen]
+    if skipped:
+        reasons = {dead[reviewer_family(entry)] for entry in skipped}
+        why = (f"skipped : {', '.join(skipped)} -- {reasons.pop()}" if len(reasons) == 1
+               else "skipped : " + "; ".join(f"{entry} ({dead[reviewer_family(entry)]})"
+                                            for entry in skipped))
+        sys.stdout.write(f"{why}; an independent family that can run was preferred (review law: a blocked "
+                         "independent seat is waited for, never replaced by a same-family verdict)\n")
+    if chosen in dead:
+        sys.stdout.write(f"🔴 PARKED: {batch['reviewer']} cannot launch now ({dead[chosen]}); the batch "
+                         "waits for that seat (review law) — a same-family verdict is the last resort, and only "
+                         "when no independent family is left\n")
     sys.stdout.write(f"opened {batch['id']}: {len(rows)} commits, "
                      f"{rows[0]['short']}..{rows[-1]['short']}\n")
     sys.stdout.write(f"register: {reg}\n")
@@ -691,18 +1259,22 @@ def command_open(args: argparse.Namespace) -> int:
 
 
 def make_batch(rows: list[dict], reviewer_override: str | None = None,
-               historical: bool = False, require_independent: bool = False) -> dict:
+               historical: bool = False, require_independent: bool = False,
+               dead: dict[str, str] | None = None) -> dict:
     """One batch record plus its brief on disk. Shared by `open` and `backfill`."""
-    reviewer, why = pick_reviewer(rows, reviewer_override, require_independent)
+    reviewer, why = pick_reviewer(rows, reviewer_override, require_independent, dead)
     batch = {
         "id": f"CR-{rows[-1]['at'][:10].replace('-', '')}-{rows[-1]['short']}",
         "opened_at": now(),
         "commits": [r["sha"] for r in rows],
         "shorts": [r["short"] for r in rows],
         "authors": sorted({r["model"] for r in rows}),
-        "author_families": sorted({r["family"] for r in rows}),
+        # Every family the batch's trailers name, not only each commit's author: a cherry-picked
+        # commit carries the trailer of the one it was based on, and that family wrote this code too.
+        "author_families": sorted({family for r in rows for family in row_families(r)}),
         "reviewer": reviewer,
         "reviewer_why": why,
+        "reviewer_blocked": why.startswith("BLOCKED"),
         "same_family": why.startswith("SAME-FAMILY"),
         "same_family_accepted": why.startswith("SAME-FAMILY"),
         "status": "pending",
@@ -720,8 +1292,9 @@ def fallback_after_launch_failure(batch_id: str, detail: str) -> str | None:
     if batch is None:
         raise ValueError(f"no such batch: {batch_id}")
     current = str(batch["reviewer"])
-    candidates = [family for family in preference()
-                  if family not in _batch_author_families(batch)]
+    authors = _batch_author_families(batch)
+    candidates = [entry for entry in preference()
+                  if reviewer_family(entry) not in authors]
     failures = batch.setdefault("launch_failures", [])
     failures.append({"family": current, "at": now(), "reason": detail[:500]})
     try:
@@ -751,13 +1324,14 @@ def command_backfill(args: argparse.Namespace) -> int:
     if args.batches:
         chunks = chunks[:args.batches]
     spread = [f.strip() for f in args.spread.split(",") if f.strip()] if args.spread else []
+    dead = dead_families()
     opened = []
     for index, chunk in enumerate(chunks):
         if len(chunk) < args.size and not args.allow_short:
             continue
         forced = args.reviewer or (spread[index % len(spread)] if spread else None)
         try:
-            batch = make_batch(chunk, forced, historical=True)
+            batch = make_batch(chunk, forced, historical=True, dead=dead)
         except NoIndependentReviewer as exc:
             sys.stdout.write(f"🔴 stopping the backfill: {exc}\n")
             break
@@ -939,6 +1513,9 @@ def command_verdict(args: argparse.Namespace) -> int:
     reviewer_name = str(getattr(args, "reviewer", None) or batch["reviewer"]).strip()
     reviewer_family = _reviewer_family(reviewer_name)
     author_families = _batch_author_families(batch)
+    if reviewer_family in author_families and not batch.get("same_family_accepted") and getattr(args, "accept_same_family", False):
+        batch["same_family"] = True
+        batch["same_family_accepted"] = True
     if reviewer_family in author_families and not batch.get("same_family_accepted"):
         sys.stdout.write(
             f"{batch['id']}: refusing same-family review; reviewer {reviewer_name!r} resolves "
@@ -1054,6 +1631,15 @@ def _register_row_exists(text: str, cell: str) -> bool:
     return False
 
 
+def _archived_register_texts() -> list[str]:
+    r"""A row that moved out of the live file is still registered: without this a verdict for an old batch would
+    write its row a second time. Only for the real register path; a test's own REPORTS file has no archives."""
+    if tuple(REPORTS.parts[-4:]) != ("work", "agents", "registers", "REPORTS.md"):
+        return []
+    import log_months
+    return [p.read_text(encoding="utf-8", errors="replace") for p in log_months.archive_files(REPORTS.parents[3], "reports")]
+
+
 def _register_report(path: Path, *, date: str, domain: str, status: str, destination: str) -> str:
     """Append one row to REPORTS.md's live register for `path`, unless it is already registered."""
     if not path.exists() or not REPORTS.exists():
@@ -1063,7 +1649,7 @@ def _register_report(path: Path, *, date: str, domain: str, status: str, destina
     except ValueError:
         cell = path.as_posix()
     raw = REPORTS.read_bytes().decode("utf-8")
-    if _register_row_exists(raw, cell):
+    if _register_row_exists(raw, cell) or any(_register_row_exists(text, cell) for text in _archived_register_texts()):
         return "exists"
     eol = "\r\n" if "\r\n" in raw else "\n"
     row = (f"| {_cell(cell)} | {date} | {_cell(domain)} | {status} | {_cell(destination)} |{eol}")
@@ -1093,6 +1679,11 @@ POLISH_HEADER = (
     "`already fixed` row is kept as evidence this ground was covered, but it is never work.\n\n")
 
 
+def archived_polishing_text() -> str:
+    archive = POLISH.parent.parent.parent / "archive"      # work/agents/registers/POLISHING_TODO.md -> work/archive
+    return "".join(f.read_text(encoding="utf-8") for f in sorted(archive.glob("*/POLISHING_closed_*.md")) if f.is_file())
+
+
 def append_polishing(batch: dict) -> None:
     """Findings go into a register, not into a chat message.
 
@@ -1104,11 +1695,12 @@ def append_polishing(batch: dict) -> None:
     POLISH.parent.mkdir(parents=True, exist_ok=True)
     if not POLISH.exists():
         POLISH.write_text(POLISH_HEADER, encoding="utf-8")
-    text = POLISH.read_text(encoding="utf-8")
+    live = POLISH.read_text(encoding="utf-8")
+    text = live + archived_polishing_text()          # closed rows live in the month archives: ids and duplicates count there too
     who = batch.get("reviewer_name") or batch["reviewer"]
     date = str(batch.get("closed_at") or now())[:10]
-    table = "| batch |" in text
-    number = max([int(n) for n in re.findall(r"\bL(\d+)\b", text)] or [0])
+    table = "| batch |" in live
+    number = max([int(n) for n in re.findall(r"\bL(\d+)\b", text)] or [0])   # max over the file AND the archives: a reused L is a P0
     rows: list[str] = []
     todo = [(f, False) for f in batch["findings"]] + [(f, True) for f in batch.get("fixed_since", [])]
     for finding, fixed in todo:
@@ -1160,6 +1752,24 @@ def render_page() -> None:
     out += ["## Who has been writing", "", "| model | commits (last 400) |", "|---|---|"]
     for model, count in sorted(counts.items(), key=lambda kv: -kv[1]):
         out.append(f"| {model} | {count} |")
+
+    out += ["", "## Attribution warnings", "",
+            "`producer.toml` says which model each seat really ran, and `tools/worker.py` records every",
+            "launch in `.runtime/worker-launches.jsonl`. Where a commit's trailer names a family no seat",
+            "launched around it ran, or there is no trailer while seats were live, the `written by` column",
+            "above is the trailer and NOT proof of authorship.", "",
+            "A **correlation-only** note (the `correlation only:` prefix) proves only that no Worker seat of",
+            "that family was live: the ledger records launches, not authors, so it does not prove the trailer",
+            "wrong or name the Producer. A mismatch note without that prefix cites the commit's own",
+            "`task_<id>` and the trailer that seat was told to use — that one is authoritative.", ""]
+    warned = [row for row in rows if row.get("attribution")]
+    if not warned:
+        out.append("_None — every trailer is consistent with a launch in the preceding "
+                   f"{LAUNCH_WINDOW // 3600} h, or no launch is recorded for it._")
+    else:
+        out += ["| commit | trailer says | launch ledger says |", "|---|---|---|"]
+        for row in warned[-10:]:
+            out.append(f"| `{row['short']}` | {row['model']} | {row['attribution']} |")
 
     out += ["", "## Reviews", ""]
     if not state["batches"]:
@@ -1249,9 +1859,30 @@ def authorship_problem(message: str, environ: dict | None = None) -> str | None:
             "person wrote it, `Authored-By: human`. Without it the commit escapes the cross-family review.")
 
 
+_SECRET_LINE = re.compile(
+    r"\b[A-Z0-9_]*(?:API_KEY|_TOKEN|_SECRET|PASSWORD|ACCESS_KEY)[A-Z0-9_]*\s*[=:]\s*['\"]?[A-Za-z0-9_\-./+]{16,}")
+
+
+def secret_problem(message: str) -> str | None:
+    """None, or why the message looks like it carries a credential (the value itself is never echoed)."""
+    for line in message.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        match = _SECRET_LINE.search(line)
+        if match:
+            name = re.split(r"\s*[=:]", match.group(0), maxsplit=1)[0]
+            return (f"the message assigns a value to {name} — it looks like a credential (an environment dump?). "
+                    "Remove every such line; never paste `env`/`set` output into a commit message.")
+    return None
+
+
 def command_check_msg(args: argparse.Namespace) -> int:
     """The commit-msg hook body (installed by `knowledge_gate.py install`): exit 1 = refused."""
     message = Path(args.file).read_text(encoding="utf-8", errors="replace")
+    secret = secret_problem(message)
+    if secret:
+        sys.stderr.write(f"\nCOMMIT REVIEW secret check refused this commit:\n- {secret}\n\n")
+        return 1
     problem = authorship_problem(message)
     if problem:
         sys.stderr.write(f"\nCOMMIT REVIEW authorship check refused this commit:\n- {problem}\n\n")
@@ -1292,6 +1923,9 @@ def main(argv: list[str] | None = None) -> int:
     verdict.add_argument("--force", action="store_true",
                          help="record the verdict even though Orca says the reviewer is still "
                               "running -- this DISCARDS that review; only for a deliberate override")
+    verdict.add_argument("--accept-same-family", action="store_true",
+                         help="take a fresh-session review by a family that authored part of the batch (marked "
+                              "«same-family (weaker)»); only when no independent family is alive")
     verdict.set_defaults(func=command_verdict)
 
     bind = sub.add_parser("bind", help="attach a Task to a batch opened and launched by hand")

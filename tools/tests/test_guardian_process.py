@@ -39,7 +39,7 @@ def test_status_says_stopped_without_a_lock_even_if_a_stale_pid_file_exists(work
     monkeypatch.setenv("GUARDIAN_RUNTIME", str(workdir))
     (workdir / "guardian.pid").write_text(json.dumps({"pid": os.getpid(), "token": "t"}), encoding="utf-8")
     assert guardian.main(["status"]) == 0
-    assert "Guardian: stopped" in capsys.readouterr().out  # PID reuse cannot fake «running»: the lock decides
+    assert "Guardian: stopped" in capsys.readouterr().out
 
 
 def test_status_flags_a_hung_guardian_whose_heartbeat_is_stale(workdir, monkeypatch, capsys):

@@ -691,3 +691,18 @@ def test_the_review_baseline_skips_the_templates_history_once(workdir):
     (state / "COMMIT_REVIEW_STATE.json").write_text("{}", encoding="utf-8")
     assert wizard.set_review_baseline(workdir, runner) == ""  # already set: left alone
     assert len(calls) == 1
+
+
+def test_starter_pages_and_sections_are_created_once(tmp_path):
+    (tmp_path / "producer.toml").write_text("[project]\nname = \"x\"\n", encoding="utf-8")
+    assert len(wizard.ensure_starter_pages(tmp_path, "en")) == 4
+    assert (tmp_path / "work/PROMISES.md").is_file()
+    assert len(wizard.ensure_starter_sections(tmp_path / "producer.toml")) == 2
+    assert wizard.ensure_starter_pages(tmp_path, "en") == []
+    assert wizard.ensure_starter_sections(tmp_path / "producer.toml") == []
+
+
+def test_doctor_names_a_key_file_inside_the_repository(tmp_path):
+    import producer
+    assert "inside the repository" in producer.keys_problem(tmp_path / "keys.env", tmp_path)
+    assert producer.keys_problem(tmp_path.parent / "elsewhere.env", tmp_path) == ""

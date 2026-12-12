@@ -1,47 +1,17 @@
 #!/usr/bin/env python3
-"""setup.py — first-run setup for the shareable «producer» skeleton.
-
-A friend clones the skeleton, runs ``python tools/setup.py`` once, and gets a project that
+r"""A friend clones the skeleton, runs ``python tools/setup.py`` once, and gets a project that
 knows its name, its language, which agent CLIs are installed, a roster the Guardian can keep
 filled, a keys file outside git, and the next two commands to run. Everything is stdlib only
 and works on Windows and Linux.
 
-    python tools/setup.py
-    python tools/setup.py --non-interactive --name mysite --lang en --yes
-    python tools/setup.py --preset solo-claude --unattended    # one Claude subscription, overnight
-
-What it does:
-1. asks the project name, owner language (ru/en) and timezone (default from the OS);
-2. detects the agent CLIs on PATH and prints found/missing with one install hint each.
-   ``orca`` and ``claude`` are required: when one is missing the wizard still writes the config but
-   exits 1 and does NOT print launch instructions (``--allow-missing`` for a deliberate dry run).
-   «On PATH» means installed, not logged in or entitled to a model; ``--probe`` runs each found
-   CLI's ``--version`` (free) so you know it at least starts;
-3. ensures the keys file exists (``[paths] keys_file`` in ``producer.toml``, default
-   ``~/.config/producer/keys.env``; chmod 600; commented variable NAMES only);
-4. picks a PRESET from ``tools/presets.toml`` (``--list-presets``) and writes the Producer routes and
-   ``[[roster]]`` (the single-command fallback ``[guardian] producer_command`` is kept in step):
-   * ``solo-claude`` — the first-class path: ONE Claude subscription. Producer = Claude Sonnet
-     (medium); Workers = one Sonnet + one Haiku; no other route. All three tabs share one 5-hour
-     window. This is the default when ``claude`` is the only agent CLI found;
-   * ``claude-max-100`` / ``claude-plus-go`` / ``budget-free`` … — the other presets of presets.toml
-     (cost and what each needs are shown; ``auto`` picks the fullest one this machine can run);
-   * ``full`` — Producer = Sonnet plus a worker seat for every extra CLI found (OpenCode, Codex…);
-   ``--unattended`` adds Claude's permission-bypass flag to every Claude command (overnight runs
-   need it; it is never added by default). Re-running keeps your commands and timers: they are
-   rewritten only with ``--preset`` or ``--reset-guardian``;
-5. writes ``[review] reviewers`` from the CLIs found and installs the commit-msg hook (knowledge gate,
-   which is off until product globs are set, plus the agent-authorship check);
-6. in English mode renames/rewrites the untouched Russian seed pages (brief, digest, …) to English;
-7. ``git init`` if needed; if ``origin`` points at the template repository, renames it to
-   ``template`` (push disabled) and prints how to create the user's own repo;
-8. prints the next two commands (``guardian.py start`` then ``guardian.py autonomy on``).
+python tools/setup.py
+python tools/setup.py --non-interactive --name mysite --lang en --yes
+python tools/setup.py --preset solo-claude --unattended    # one Claude subscription, overnight
 
 ``producer.toml`` is only ever changed by :func:`write_config`: it replaces ``[project]`` and
 ``[setup]`` and — only when the preset is (re)applied — ``[guardian]`` and every ``[[roster]]``
 block; every other section (``[paths]``, ``[orca]``, ``[knowledge]`` when the gate stays off, and
-any section another seat appended) stays untouched.
-"""
+any section another seat appended) stays untouched."""
 from __future__ import annotations
 
 import argparse
@@ -91,7 +61,7 @@ CLI_HINTS: tuple[tuple[str, str], ...] = (
     ("gh", "GitHub CLI — optional PRs; https://cli.github.com"),
 )
 REQUIRED_CLIS = ("orca", "claude")
-WORKER_CLIS = ("codex", "opencode", "agy", "cmd")  # an agent CLI beyond Claude makes the setup «full»
+WORKER_CLIS = ("codex", "opencode", "agy", "cmd")
 
 KEY_NAMES = (
     "OPENROUTER_API_KEY",
@@ -214,11 +184,7 @@ def missing_required(found: dict[str, str | None]) -> list[str]:
 
 
 def probe_clis(found: dict[str, str | None], runner=subprocess.run) -> dict[str, str]:
-    """`<cli> --version` for every found CLI: proves it starts. Free, no model request.
-
-    Says nothing about login or model access; that needs a real request (README, «connect
-    accounts») which can cost quota, so it is never run implicitly.
-    """
+    r"""`<cli> --version` for every found CLI: proves it starts. Free, no model request."""
     result: dict[str, str] = {}
     for name, path in found.items():
         if not path or name in ("cmd",):  # `cmd` may be Windows' own shell: never run it blindly
@@ -369,7 +335,6 @@ def solo_claude_roster(unattended: bool = False) -> list[Seat]:
 def default_roster(
     found: dict[str, str | None], environ: dict[str, str] | None = None, unattended: bool = False
 ) -> list[Seat]:
-    """The «full» roster from what is installed: claude -> Sonnet; opencode -> Go/free; codex -> Luna."""
     env = os.environ if environ is None else environ
     roster: list[Seat] = []
     if found.get("claude"):
@@ -421,9 +386,6 @@ def ensure_keys_file(path: Path) -> bool:
     return True
 
 
-# ---------------------------------------------------------------- Claude permission mode
-# The first-run question (owner ~20:2x: «чтобы не заебывали с permission approval — … посоветовало поставить авто»):
-# a = no prompts (recommended: parallel Workers and the night run unattended), b = auto-edits with a Bash allow-list.
 PERMISSION_ALLOW_B = (
     "Bash(git:*)",
     "Bash(python:*)",
@@ -505,11 +467,7 @@ HANDOVER_STANDING_HEADING = "## Standing until changed"
 
 
 def record_handover_standing(root: Path, text: str) -> bool:
-    """Add one dated line under `## Standing until changed` in HANDOVER.md (idempotent).
-
-    Used to record the permission mode so a Producer started later never asks the question again
-    (`START_PROMPT.md` §0a). No HANDOVER yet (a bare directory) -> nothing to do.
-    """
+    r"""Add one dated line under `## Standing until changed` in HANDOVER.md (idempotent)."""
     path = Path(root) / "work" / "agents" / "state" / "HANDOVER.md"
     if not path.is_file():
         return False
@@ -830,6 +788,48 @@ def localize_owner_pages(root: Path, lang: str) -> list[str]:
     return notes
 
 
+STARTER_SECTIONS = {
+    "status": '# The status digest (keyword in OWNER_SHORTHANDS.md) runs this command for its progress block; "" = none.\n'
+              '[status]\nprogress_command = ""\n',
+    "day_batch": '# Optional day batch rhythm (tools/day_batch.py): roster seat names.\n'
+                 '[day_batch]\njudge_seat = "sonnet"\nbuild_seats = ["deepseek"]\n',
+}
+
+
+def ensure_starter_pages(root: Path, lang: str) -> list[str]:
+    """Create the state and owner pages the tools keep, only where missing; never overwrite."""
+    root = Path(root)
+    promises = "work/PROMISES.md" if lang == "en" else "work/НЕВЫПОЛНЕННЫЕ_ОБЕЩАНИЯ.md"
+    title = "# Open promises" if lang == "en" else "# Невыполненные обещания"
+    pages = {
+        promises: title + "\n",
+        "work/agents/state/PROMISES_STATE.json": '{"rows": [], "lastSweep": null}\n',
+        "work/agents/state/SVYAZ_MARKS.md": "# Status digest marks\n\n## Marks\n",
+        "work/agents/state/leads/README.md": "# Lead state pages\n\nOne page per lane, rewritten in place by its lead.\n",
+    }
+    notes = []
+    other = root / "work/НЕВЫПОЛНЕННЫЕ_ОБЕЩАНИЯ.md"
+    if lang == "en" and other.is_file() and other.read_text(encoding="utf-8").strip() == "# Невыполненные обещания":
+        other.unlink()                                 # the untouched Russian seed
+    for rel, text in pages.items():
+        path = root / rel
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8", newline="\n")
+            notes.append(f"created {rel}")
+    return notes
+
+
+def ensure_starter_sections(path: Path) -> list[str]:
+    """Append the config sections an older producer.toml lacks; existing ones are left alone."""
+    text = Path(path).read_text(encoding="utf-8")
+    missing = [name for name in STARTER_SECTIONS if not re.search(rf"^\[{name}\]", text, re.M)]
+    if missing:
+        text = text.rstrip("\n") + "\n\n" + "\n".join(STARTER_SECTIONS[name] for name in missing)
+        Path(path).write_text(text, encoding="utf-8", newline="\n")
+    return [f"added [{name}] to producer.toml" for name in missing]
+
+
 # ---------------------------------------------------------------- external steps
 def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -1115,6 +1115,8 @@ def run_setup(
             out("Recorded the permission mode in HANDOVER (Standing until changed).")
     for note in localize_owner_pages(root, lang):
         out(f"Owner page: {note}")
+    for note in ensure_starter_pages(root, lang) + ensure_starter_sections(config_path):
+        out(note)
     if git_init and ensure_git_repo(root):
         out("Initialized a git repository (git init).")
     for line in fix_template_remote(root, re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "my-project"):

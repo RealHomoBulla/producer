@@ -1,19 +1,14 @@
-"""Ruling Gate: verify whether an owner ruling already exists before asking the owner.
+r"""Ruling Gate: verify whether an owner ruling already exists before asking the owner.
 
 A generic port of the pack's ruling gate, with the project-specific sources removed. It reads
 the durable decision registers this skeleton defines:
 
-  1. ``work/agents/registers/OPEN.md``      — the open-decisions register (index rows + sections)
-  2. ``work/agents/registers/RULINGS.md``   — the law/ruling register (optional)
-  3. ``work/agents/registers/TODO.md``      — closed tasks that carry a verdict
-
 Fail-closed contract:
-  - "NOT_FOUND" represents permission to ask the owner.
-  - If any source is unreadable or fails to parse, the status is ERROR / UNCHECKED.
-  - An unreadable source NEVER produces "NOT_FOUND". Asking the owner is BLOCKED (fail-closed).
+- "NOT_FOUND" represents permission to ask the owner.
+- If any source is unreadable or fails to parse, the status is ERROR / UNCHECKED.
+- An unreadable source NEVER produces "NOT_FOUND". Asking the owner is BLOCKED (fail-closed).
 
-Exit codes for the CLI: 0 FOUND · 1 NOT_FOUND · 2 ERROR/UNCHECKED.
-"""
+Exit codes for the CLI: 0 FOUND · 1 NOT_FOUND · 2 ERROR/UNCHECKED."""
 from __future__ import annotations
 
 import argparse
@@ -67,7 +62,6 @@ class GateResult:
 
 
 def extract_date(text: str, fallback_date: str = "unknown") -> str:
-    """Extract standard ISO date (YYYY-MM-DD) or Russian date (DD.MM)."""
     m_iso = re.search(r"\b(20\d\d-[01]\d-[0-3]\d)\b", text)
     if m_iso:
         return m_iso.group(1)
@@ -78,7 +72,6 @@ def extract_date(text: str, fallback_date: str = "unknown") -> str:
 
 
 def normalize_sec(sec: str) -> str:
-    """Normalize §1.488 -> 1.488."""
     s = sec.strip()
     if s.startswith("§"):
         s = s[1:]
@@ -86,7 +79,6 @@ def normalize_sec(sec: str) -> str:
 
 
 def make_sec_regex(clean_sec: str) -> re.Pattern:
-    """Match a section number with a boundary, avoiding §1.1 matching §1.11."""
     escaped = re.escape(clean_sec)
     return re.compile(r"(?:§|(?<![\w.])\b)" + escaped + r"(?!\w|\.\d)")
 
@@ -115,7 +107,6 @@ _STATE_ICON_RE = re.compile(
     "|".join(re.escape(icon) for icon in (_CLOSED_STATE_ICON,) + _OPEN_STATE_ICONS)
 )
 _INDEX_ROW_SECTION_RE = re.compile(r"§?(\d+(?:\.\d+)?[a-z]?)(?!\w|\.\d)")
-# The shipped OPEN.md template indexes with list lines:  - §12 · ✅ ruled · short title
 _LIST_INDEX_RE = re.compile(r"^[-*]\s*(§\d+(?:\.\d+)?[a-z]?)\s*[·|—–-]\s*(.*)$")
 # Ruling-body labels, Russian and English; the English ones are the template's own.
 _RULING_LABELS = ("**Рулинг владельца:**", "**Ответ владельца:**", "**Ruling:**", "**Owner ruling:**",
@@ -125,8 +116,7 @@ _ANSWER_LABELS = ("**Answer:**", "**Ответ:**", "**Owner answer:**", "**От
 
 
 def label_content(line: str, labels: Tuple[str, ...]) -> Optional[str]:
-    """Text after the first label found in `line`, or None. Empty text or the template's own
-    placeholder («<his words verbatim>») is no ruling at all."""
+    r"""Text after the first label found in `line`, or None."""
     for label in labels:
         if label in line:
             content = line.split(label, 1)[1].strip().strip("-").strip()
@@ -141,8 +131,6 @@ _ANSWER_LINE_RE = re.compile(
 
 
 def _answer_text(line: str) -> Optional[str]:
-    """The owner's answer on a blitz answer line - `Answer (<UTC>): «...»` as the blitz brief writes
-    it, or `**Answer:** ...` - or None for no answer / an empty or placeholder one."""
     match = _ANSWER_LINE_RE.match(line)
     if not match or not re.match(r"^\s*(?:\*\*)?(?:Answer|Ответ)", line, re.IGNORECASE):
         return None
@@ -153,7 +141,6 @@ def _answer_text(line: str) -> Optional[str]:
 
 
 def index_parts(stripped: str, in_table: bool, before_sections: bool) -> Optional[List[str]]:
-    """One OPEN.md index row as [_, status, row id, text], from a table row or a `- §N · ...` line."""
     if in_table and stripped.startswith("|"):
         parts = [p.strip() for p in stripped.split("|")]
         return parts if len(parts) >= 4 else None
@@ -199,7 +186,6 @@ def first_state_icon(text: str) -> Optional[str]:
 
 
 def canonical_index_states(lines: List[str]) -> Dict[str, Set[str]]:
-    """Map each section in the live OPEN.md index to its row states."""
     states: Dict[str, Set[str]] = {}
     in_index_table = False
     before_sections = True
@@ -398,7 +384,8 @@ def open_canonical_sections(open_file: Path) -> Set[str]:
 
 
 def check_todo(
-    todo_file: Path, clean_sec: Optional[str], text_query: Optional[str]
+    todo_file: Path, clean_sec: Optional[str], text_query: Optional[str],
+    label: str = "TODO.md (closed task)",
 ) -> Tuple[List[RulingMatch], Set[str]]:
     matches: List[RulingMatch] = []
     found_refs: Set[str] = set()
@@ -424,7 +411,7 @@ def check_todo(
                 for r in re.findall(r"§[0-9.]*[0-9]", stripped[:400]):
                     found_refs.add(r)
             matches.append(RulingMatch(
-                source="TODO.md (closed task)", file_path=str(todo_file), line=idx,
+                source=label, file_path=str(todo_file), line=idx,
                 date=extract_date(stripped), answer=stripped[:250], quote=stripped,
                 confidence="DIRECT",
             ))
@@ -472,6 +459,13 @@ def check_ruling(
     if registers.is_dir():
         for blitz in sorted(registers.glob("BLITZ*_ACTIVE.md")):
             default_sources[f"BLITZ:{blitz.name}"] = blitz
+    import register_archive
+    for archived in register_archive.archive_files(repo):
+        default_sources[f"TODO archive:{archived.parent.name}/{archived.name}"] = archived
+    for archived in sorted(p for pattern in ("*/OPEN_closed_*.md", "*/OPEN_20[0-9][0-9]-[0-9][0-9].md")
+                           for p in (repo / "work" / "archive").glob(pattern)):
+        if archived.is_file():
+            default_sources[f"OPEN archive:{archived.parent.name}/{archived.name}"] = archived
     if sources_override:
         default_sources.update(sources_override)
 
@@ -481,8 +475,6 @@ def check_ruling(
 
     for s_name, s_path in default_sources.items():
         if not s_path.exists():
-            # An optional register (RULINGS.md/TODO.md) may legitimately be absent; OPEN.md is the
-            # load-bearing one. Only OPEN.md's absence is an unreadable source.
             if s_name == "OPEN.md":
                 unreadable_sources.append((str(s_path), f"File not found: {s_path}"))
             continue
@@ -491,6 +483,10 @@ def check_ruling(
                 m, _refs = check_open_md(s_path, clean_sec, text)
             elif s_name == "TODO.md":
                 m, _refs = check_todo(s_path, clean_sec, text)
+            elif s_name.startswith("OPEN archive:"):
+                m, _refs = check_open_md(s_path, clean_sec, text)
+            elif s_name.startswith("TODO archive:"):
+                m, _refs = check_todo(s_path, clean_sec, text, label="TODO.md (closed task, archived)")
             elif s_name.startswith("BLITZ:"):
                 m, _refs = check_blitz(s_path, clean_sec, text)
             else:

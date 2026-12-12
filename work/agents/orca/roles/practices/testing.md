@@ -1,0 +1,1 @@
+Reproduce through the normal caller on a named revision, keeping the initial data. Return revision, fixture, route, expected and observed state, the exact command and result. Leave untested physical-device and comprehension checks explicitly open.

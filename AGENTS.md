@@ -46,6 +46,7 @@ These run continuously, in every session, whatever the current task is (procedur
 5. **Digest is continuous**: every accepted product reaches `work/ДАЙДЖЕСТ.md` in 1–3 plain sentences before acknowledging it.
 6. **Questions are tracked**: asked → `tools/unanswered.py add`; answered → `close` in the same turn.
 7. **Reports become decisions** (law 6c): no report stays unrouted; `REPORTS.md` says where each one went.
+7a. **Promises are swept**: `tools/producer_selfcheck.py add|done|sweep`; the owner page lists what is still owed.
 8. **HANDOVER is always current** and committed at every boundary; the mailbox cursor moves the turn a line is handled.
    **Promises made in chat are tracked** in `work/agents/state/SELF_CHECK.md` (or a `TODO.md` row) the same turn, and checked
    at every handover.
@@ -80,6 +81,13 @@ _Not filled yet — the first Producer runs the kickoff (`work/agents/orca/START
 | **the owner throws a new, unaccepted idea** | one dated line in `work/agents/registers/ДАЛЬНИЙ_ЯЩИК.md`; keep working the near queue |
 | **work on one part of the product** | its page in `work/systems/` (shape: `work/systems/PAGE_TEMPLATE.md`) |
 | **answer «how does X work here» / find a command** | `work/agents/knowledge/` first, then `python tools/context_index.py find <words>`, then grep |
+| **write briefs, accept, spend** (Producer) | [`work/agents/orca/PRODUCER_CRAFT.md`](work/agents/orca/PRODUCER_CRAFT.md) · templates [`work/agents/orca/templates/`](work/agents/orca/templates/README.md) |
+| **be a Worker** | [`work/agents/orca/WORKER_CARD.md`](work/agents/orca/WORKER_CARD.md) · practice roles [`roles/ROLE_DISPATCH.md`](work/agents/orca/roles/ROLE_DISPATCH.md) |
+| **run lead lanes** | [`docs/agents/LEADS.md`](docs/agents/LEADS.md), [`docs/agents/LEAD_ROLES.md`](docs/agents/LEAD_ROLES.md), [`work/agents/orca/LEAD_SCHEDULE.md`](work/agents/orca/LEAD_SCHEDULE.md) |
+| **connect accounts or start a new project** | [`work/agents/orca/FIRST_RUN.md`](work/agents/orca/FIRST_RUN.md) |
+| **rotate, hand over, close tabs** | [`work/agents/orca/ROTATION.md`](work/agents/orca/ROTATION.md) |
+| **the owner sends a skill, repo or package link** | [`work/agents/knowledge/SKILL_INTAKE.md`](work/agents/knowledge/SKILL_INTAKE.md) · text from outside: [`UNTRUSTED_CONTENT.md`](work/agents/knowledge/UNTRUSTED_CONTENT.md) |
+| **answer «связь» (status since last time)** | [`work/agents/state/SVYAZ_MARKS.md`](work/agents/state/SVYAZ_MARKS.md) |
 | **write anything an agent will read** | `.claude/skills/writing-for-agents/SKILL.md` |
 
 ## Laws — always in force

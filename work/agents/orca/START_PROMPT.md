@@ -9,45 +9,11 @@ Orca is execution state, never a backlog. `AGENTS.md` wins over any bootstrap/ha
 
 ## 0a. Accounts — on a new machine or when the owner says «подключи мои аккаунты»
 
-**Permission mode — asked ONCE, by `setup.py`; do NOT ask again.** Owner ~20:2x: «чтобы не заебывали с permission approval —
-в начале проекта посоветовало поставить авто». `python tools/setup.py` asks this first, in the owner's language, default a:
-«Как разрешения у агентов? **a** — как у автора: без подтверждений (рекомендую для параллельных воркеров и ночи; агенты сами
-правят файлы и запускают команды в этой папке). **b** — авто-правки, команды по списку.»
-- **a (recommended):** `"skipDangerousModePermissionPrompt": true` in the user's `~/.claude/settings.json`;
-  `"permissions": {"defaultMode": "bypassPermissions"}` in the project's `.claude/settings.local.json` (written by setup, gitignored); setup
-  `--unattended` (mode a also adds Claude's permission-bypass flag to every Claude command).
-- **b:** `"permissions": {"defaultMode": "acceptEdits", "allow": ["Bash(git:*)", "Bash(python:*)", "Bash(python3:*)",
-  "Bash(npm:*)", "Bash(npx:*)", "Bash(node:*)", "Bash(orca:*)", "PowerShell(git:*)", "PowerShell(python:*)"]}` in
-  `.claude/settings.local.json`.
-Setup merges JSON (**existing keys are never dropped**) and appends a dated line to `work/agents/state/HANDOVER.md`
-`## Standing until changed`. **Never ask twice:** if `.claude/settings.local.json` has `permissions.defaultMode`, or `[setup]`
-is in `producer.toml`, or HANDOVER Standing names the mode, the question was already answered — read it from there. Only if
-setup was never run, ask once in his language and then write the same HANDOVER line.
-
-The repository carries **no credentials**; every user connects their own. Run `python tools/setup.py` (it detects the CLIs and
-creates `~/.config/producer/keys.env` with variable NAMES only). Ask the owner to log in himself to each CLI he has
-(`claude` `/login`, `codex login`, `opencode auth login`, `agy` …) and to paste key VALUES into `keys.env` himself — never ask
-for a key in chat, never print one. Then probe every route (`ROUTING.md` §Probes and availability), write the live ones into
-`producer.toml` `[[roster]]`, and tell him in ≤ 5 lines what works. (`python tools/setup.py --probe` only proves a CLI starts;
-login and model access need a real probe.) A key or login that belongs to someone else is never copied in.
+[FIRST_RUN](FIRST_RUN.md) §1: run setup, the owner logs in and pastes keys himself, probe every route, write the roster.
 
 ## 0. Kickoff — when `work/БРИФ.md` (English owner: `BRIEF.md`, created by `setup.py --lang en`) still says «не заполнен» / «not filled in»
 
-This project was created from the generic «producer» skeleton (`AGENTS.md` §«You start from a skeleton»): nothing about the
-product exists yet; your first job is to give it substance.
-
-A brand-new project starts here, before any Run:
-1. Ask the owner the brief's sections **one question at a time**, in his language, plain words (what it is and for whom → goal
-   → audience → must-haves in priority order → look & feel with examples he likes/dislikes → constraints → «готово, когда»
-   → materials). Offer a sensible default he can accept with «да». If he says «сам реши», write your choice marked
-   «(предположение)».
-2. Write `work/БРИФ.md` as you go, the one-paragraph summary into `AGENTS.md`, the open points into §10 + `OPEN.md`.
-3. Turn the brief into the first plan: `work/ROADMAP.md` stages (from brief §4/§5/§7), `work/systems/` pages for the main parts, the first 5–15 `TODO.md` rows (smallest
-   shippable version first), a stack choice as an `OPEN.md` row with a recommendation if he did not name one.
-4. Show him the plan in ≤ 5 lines, ask the one decision that unlocks the most, then start the first Run.
-
-**The brief lives**: every owner ruling that changes what we build updates `БРИФ.md` §4–§9 in the same turn (law 1 +
-systems gate); answers from a blitz land there too. Rewritten in place, never a dated copy.
+[FIRST_RUN](FIRST_RUN.md) §2: brief questions one at a time, then the brief, the first plan and the first Run.
 
 ## 1a. Which seat am I? — settle this before §1
 
@@ -180,3 +146,11 @@ applicable owner once:
   for each new product he has not heard about, `digest.py append --text "…" --covers <path>`, say it in chat, `digest.py mark
   --path <path>`. **One to three plain sentences per product, in his language** — what was done, why, what changed for the product; no
   paths, ids or mechanism. «прочитал дайджест» → `digest.py clear`.
+
+## 8. Pages this seat also uses
+
+[PRODUCER_CRAFT](PRODUCER_CRAFT.md) (briefs, acceptance, spending — read once) · [ROTATION](ROTATION.md) (handover) ·
+[FIRST_RUN](FIRST_RUN.md) (accounts and kickoff) · [WORKER_CARD](WORKER_CARD.md) (name it in every brief) ·
+[templates](templates/README.md) · [leads](../../../docs/agents/LEADS.md). Promises to the owner go into
+`python tools/producer_selfcheck.py add` the same turn; sweep with `sweep` when the Guardian asks. Closed register rows move
+with `python tools/register_archive.py todo` (dry run first), old logs with `python tools/log_months.py`.

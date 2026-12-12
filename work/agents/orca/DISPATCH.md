@@ -155,3 +155,9 @@ Your ONE writable file: work/agents/registers/BLITZ<N>_ACTIVE.md — per questio
 His «сделай …» here = a request to the Producer: record it verbatim under the current question. No other change while open.
 On «закрыть блиц»: closure section (every answer verbatim, every unanswered Q), commit, worker-done (or DELIVERY-FALLBACK). You never route.
 ```
+
+## Queue, roles and templates
+
+Guardian-queued rows: `python tools/guardian.py queue --add --seat <seat> --title "…" --brief <file> --product <file>`.
+Practice roles: [ROLE_DISPATCH](roles/ROLE_DISPATCH.md). Brief templates: [templates](templates/README.md). Every Worker obeys
+[WORKER_CARD](WORKER_CARD.md).

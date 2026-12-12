@@ -1,0 +1,1 @@
+Start from the project's existing components and tokens. Name the primary action and capture the same populated state at a narrow and a wide width. Put a visual choice to the owner as variants, and ask for a separate read-only critique.

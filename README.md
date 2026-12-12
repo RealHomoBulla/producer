@@ -19,7 +19,8 @@ Follow these steps exactly, in order; do not guess. Speak to the user in their l
    how to create the user's own repo.
 2. **Check the machine.** `cd <folder>` then `python tools/producer.py doctor`. It is read-only and prints `ok / WARN / FAIL`
    with the fix for each line. Python 3.11+ and Git are required (on Windows install `tzdata` so time-zone names
-   resolve); fix every `FAIL` before going on.
+   resolve); fix every `FAIL` before going on. CI runs on Linux; Windows is untested for now (the clean-copy
+   and reaper tools use `fcntl`).
 3. **Set up.** Ask the user for the project name, the language of the owner pages (`ru` or `en`) and the **permission mode**:
    **a** = no permission prompts (recommended for parallel Workers and the night run; agents edit files and run commands in
    this folder themselves) or **b** = auto-edits plus a command allow-list. Then `python tools/setup.py` — or, only if the user
@@ -39,6 +40,14 @@ Follow these steps exactly, in order; do not guess. Speak to the user in their l
 7. **Always:** commit exact paths (`git commit --only -m "…" -- <paths>`), keep keys outside the repo, and put anything the
    owner must decide into `work/agents/registers/OPEN.md` — not into a long chat message. `setup.py` leaves the tree dirty
    on purpose: commit `producer.toml` and the new files under `work/agents/state/` it wrote as the project's first commit.
+
+## What's new since 2026-10
+
+- **Lead lanes**: optional co-producers that queue, accept and report one direction ([docs/agents/LEADS.md](docs/agents/LEADS.md)).
+- **Guardian queue**: `python tools/guardian.py queue`; the Guardian launches rows, sleeps and wakes seats around limits.
+- **Machine safety**: clean copies and worktrees (`tools/clean_copy.py`), a heavy-run gate (`tools/worker.py heavy`), disk reaper, load modes (`tools/load_mode.py`).
+- **Owner method**: blitz cross-check, unanswered and promises pages, digest archive, «связь» status digest, commit-review gate over product commits, monthly archives (`tools/register_archive.py`, `tools/log_months.py`), day batch (`tools/day_batch.py`).
+- **Method pages**: Producer craft, Worker card, rotation, first run, role cards, brief and report templates, skill intake.
 
 ## Что нужно установить
 
@@ -152,5 +161,5 @@ OpenCode Go), **budget-free** (только бесплатные модели) �
 Тесты инструментов — на pytest: `python -m pip install -r requirements-dev.txt`, затем
 `python -m pytest -q tools/tests -p no:cacheprovider`. Если на Windows pytest падает с ошибкой доступа к
 `%TEMP%\pytest-of-<имя>`, добавь свою папку: `--basetemp <новая папка>`. На Windows с кириллицей в консоли можно задать
-`PYTHONUTF8=1`. Проверка документации: `python tools/doc_check.py`. Этот же набор гоняет CI на Windows и Linux
-(`.github/workflows/tests.yml`).
+`PYTHONUTF8=1`. Проверка документации: `python tools/doc_check.py`. Этот же набор гоняет CI на Linux
+(`.github/workflows/tests.yml`). Windows пока не проверяется: инструменты чистых копий и уборки используют `fcntl`.

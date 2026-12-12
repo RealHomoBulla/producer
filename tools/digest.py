@@ -23,7 +23,8 @@ import argparse
 import json
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import owner_text
 import paths
@@ -31,13 +32,21 @@ import state_io
 
 PROJECT = paths.PROJECT
 STATE = paths.DIGEST_STATE
-# The owner-facing page. He reads this one, says "прочитал дайджест", and `clear` files it away.
 PAGE = paths.DIGEST_PAGE
 
 
 def archive_dir():
     """Where `clear` files the read digest: `[paths] archive_dir` (default `.runtime/archive`) / digests."""
     return paths.archive_dir() / "digests"
+
+
+def month_archives() -> list:
+    return sorted((PROJECT / "work" / "archive").glob("*/DIGEST_*.md"))
+
+
+def archived_text() -> str:
+    r"""The text of every month archive."""
+    return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in month_archives() if p.is_file())
 
 
 OWNER_TIME, TIMEZONE_WARNING = paths.owner_tzinfo()
@@ -53,7 +62,7 @@ AGENTS = "work/agents"
 
 # Folders under `agents/` that are NOT owner-facing products. Everything else is watched.
 NOT_A_PRODUCT = frozenset({
-    "registers",   # TODO/OPEN/REPORTS/POLISHING — where products are ROUTED, not products
+    "registers",
     "state",       # HANDOVER, machine journals — internal continuity
     "archive",     # retired material
     "_harvest",    # mechanical harvest output
@@ -193,7 +202,7 @@ def command_mark(args: argparse.Namespace) -> int:
     # A product counts as told about if the digest page names it, OR if `append --covers` said so.
     # The second route exists because the first contradicted his own length rule (no paths in the
     # owner page). `covered` is the service ledger — it never touches the page he reads.
-    page_text = PAGE.read_text(encoding="utf-8") if PAGE.exists() else ""
+    page_text = (PAGE.read_text(encoding="utf-8") if PAGE.exists() else "") + "\n" + archived_text()
     covered = state.get("covered", {})
     invalid = [path for path in targets if path not in rows]
     unbacked = [path for path in targets
@@ -307,11 +316,12 @@ def command_clear(args: argparse.Namespace) -> int:
     PAGE.unlink()
     state = load()
     covered = state.get("covered", {})
+    named = text + "\n" + archived_text()          # an entry cut to a month archive still told him about its products
     marked = kept = uncovered = 0
     for row in products(args.days):
         path = row["path"]
         entry = covered.get(path)
-        if not entry and path not in text:
+        if not entry and path not in named:
             uncovered += 1  # no section named it: nobody told him, so it stays on the list
             continue
         pinned = entry.get("mtime") if entry else None
@@ -331,6 +341,164 @@ def command_clear(args: argparse.Namespace) -> int:
     left = kept + uncovered
     note = f"; {left} product(s) the page did not cover or that changed since stay UNREPORTED" if left else ""
     sys.stdout.write(f"archived to {target}; {marked} marked reported{note}\n")
+    return 0
+
+
+ARCHIVE_AFTER_DAYS = 7
+ENTRY_HEADER_RE = re.compile(rf"^### (?:{_HEADER_WORDS})\b.*$")
+ENTRY_STAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2})")
+
+
+class Entry:
+    """One `### Added <stamp>` section with the `---` line that separates it from the entry above."""
+
+    def __init__(self, lines: list, stamp: str | None, start: int):
+        self.lines, self.stamp, self.start = lines, stamp, start
+        self.verdict = self.reason = self.target = ""
+
+    @property
+    def text(self) -> str:
+        return "".join(self.lines)
+
+
+def split_entries(text: str) -> tuple:
+    """(preamble text, entries). Cut on `\\n` only; the owner's page is never reflowed, only cut at entry borders."""
+    import log_months
+    lines = log_months.split_lines(text)
+    heads = [n for n, line in enumerate(lines) if ENTRY_HEADER_RE.match(line.rstrip("\n"))]
+    starts = [n - 2 if n >= 2 and not lines[n - 1].strip() and lines[n - 2].strip() == "---" else n for n in heads]
+    if not starts:
+        return text, []
+    entries = []
+    for i, (head, start) in enumerate(zip(heads, starts)):
+        end = starts[i + 1] if i + 1 < len(starts) else len(lines)
+        found = ENTRY_STAMP_RE.search(lines[head])
+        entries.append(Entry(lines[start:end], found.group(1) if found else None, start + 1))
+    return "".join(lines[:starts[0]]), entries
+
+
+def acknowledged(stamp: str, by_stamp: dict, covered: dict, reported: dict):
+    r"""True when every product the entry covers was reported at the covered revision; None when the state names none."""
+    paths_ = by_stamp.get(stamp)
+    if not paths_:
+        return None
+    for path in paths_:
+        told = reported.get(path)
+        pinned = covered[path].get("mtime")
+        if not told or (pinned is not None and told.get("mtime") != pinned):
+            return False
+    return True
+
+
+def plan_archive(text: str, state: dict, now_local: datetime, older_than_days: int = ARCHIVE_AFTER_DAYS) -> tuple:
+    r"""(preamble, entries, kept text, moved by month). An entry leaves only when it is OLDER than the window."""
+    preamble, entries = split_entries(text)
+    covered, reported = state.get("covered", {}), state.get("reported", {})
+    by_stamp: dict = {}
+    for path, row in covered.items():
+        by_stamp.setdefault(row.get("section"), []).append(path)
+    window = now_local - timedelta(days=older_than_days)
+    for entry in entries:
+        if entry.stamp is None:
+            entry.verdict, entry.reason = "keep", "no stamp in the header: cannot be dated"
+            continue
+        told = acknowledged(entry.stamp, by_stamp, covered, reported)
+        old = datetime.strptime(entry.stamp, "%Y-%m-%d %H:%M") < window
+        if told and old:
+            entry.verdict, entry.reason = "move", "acknowledged and older than %d days" % older_than_days
+        elif old:
+            entry.verdict = "move"
+            entry.reason = ("older than %d days, not acknowledged (age only)" if told is False else
+                            "older than %d days, no cover recorded (age only)") % older_than_days
+        elif told:
+            entry.verdict = "keep"
+            entry.reason = "acknowledged, within %d days (a mark is not a read)" % older_than_days
+        else:
+            entry.verdict = "keep"
+            entry.reason = "unread, within %d days" % older_than_days if told is False else \
+                "no cover recorded, within %d days (the state cannot say)" % older_than_days
+        if entry.verdict == "move":
+            entry.target = "work/archive/%s/DIGEST_%s.md" % (entry.stamp[:7], entry.stamp[:7])
+    kept = preamble + "".join(e.text for e in entries if e.verdict == "keep")
+    moved: dict = {}
+    for entry in entries:
+        if entry.verdict == "move":
+            moved.setdefault(entry.target, []).append(entry)
+    return preamble, entries, kept, moved
+
+
+def command_archive(args: argparse.Namespace) -> int:
+    r"""Dry run unless `--apply`. Byte for byte; the state file is read, never written (cursor and ids keep resolving because
+    the text they point at moved to an archive that `mark` and `clear` read too)."""
+    import log_months
+    import register_archive
+    if not PAGE.exists():
+        sys.stdout.write("no digest page\n")
+        return 0
+    if args.apply and not args.allow_dirty:
+        busy = register_archive.dirty(PROJECT, PAGE)
+        if busy:
+            sys.stdout.write(f"refused: {PAGE.name} has uncommitted changes ({busy.splitlines()[0]}); wait and retry, "
+                             "or --allow-dirty if they are yours\n")
+            return 2
+    with open(PAGE, encoding="utf-8", newline="") as handle:    # read whole BEFORE anything is opened for write
+        old = handle.read()
+    state = load()
+    now_local = _owner_now().replace(tzinfo=None)
+    _, entries, kept, moved = plan_archive(old, state, now_local, args.older_than)
+    moving = [e for group in moved.values() for e in group]
+    reasons: dict = {}
+    for entry in entries:
+        key = (entry.verdict, entry.reason.split(",")[0] if entry.verdict == "keep" else entry.reason)
+        reasons[key] = reasons.get(key, 0) + 1
+    sys.stdout.write(f"digest archive: {len(entries)} entries · move {len(moving)} · keep {len(entries) - len(moving)}\n")
+    for (verdict, reason), count in sorted(reasons.items()):
+        sys.stdout.write(f"  {verdict:4} {count:5}  {reason}\n")
+    if not moving:
+        sys.stdout.write("digest archive: nothing to move\n")
+        return 0
+    moved_text = "".join(e.text for e in moving)
+    problems = log_months.prove_partition(old, kept, moved_text, [])
+    if problems:
+        sys.stdout.write("digest archive: refusing to write: " + "; ".join(problems) + "\n")
+        return 2
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+    writes = []
+    for rel, group in sorted(moved.items()):
+        target = PROJECT / rel
+        before = target.read_text(encoding="utf-8") if target.exists() else None
+        text = "".join(e.text for e in group)
+        comment = (f"<!-- archived {stamp} by tools/digest.py archive from {PAGE.relative_to(PROJECT).as_posix()}: "
+                   f"{len(group)} entries, {len(text.encode())} bytes, from line {group[0].start}… -->")
+        header = (f"# {Path(rel).stem} — entries of the owner page cut by `tools/digest.py archive`, byte for byte, "
+                  "newest batch first")
+        new_archive = log_months.compose_archive(before, header, comment, [], text)
+        want = log_months.lines_of(before or "") + log_months.lines_of(text)
+        if want - log_months.lines_of(new_archive):
+            sys.stdout.write(f"digest archive: refusing to write: {rel} would lose lines\n")
+            return 2
+        writes.append((target, new_archive))
+        sys.stdout.write(f"  {rel}: +{len(group)} entries, {len(new_archive.encode())} bytes"
+                         f"{'' if before is not None else ' (new file)'}\n")
+    sys.stdout.write(f"digest archive: {'archiving' if args.apply else 'would archive'} {len(old.encode())} -> "
+                     f"{len(kept.encode())} bytes ({len(old.splitlines())} -> {len(kept.splitlines())} lines)\n")
+    by_age = sum(1 for e in moving if e.reason.endswith("(age only)"))
+    if by_age:
+        sys.stdout.write(f"  note: {by_age} of them are not acknowledged by the state and leave BY AGE ONLY — the state "
+                         "records which products he was told about, not which page entries he read\n")
+    if not args.apply:
+        return 0
+    with open(PAGE, encoding="utf-8", newline="") as handle:
+        if handle.read() != old:                               # a `digest.py append` landed while we composed
+            sys.stdout.write("digest archive: the page changed while the tool was working; nothing was written, retry\n")
+            return 2
+    for target, text in writes:
+        register_archive.write_atomic(target, text)
+    register_archive.write_atomic(PAGE, kept)
+    missing = log_months.read_back(old, PAGE, [t for t, _ in writes])
+    sys.stdout.write(f"digest archive: done; read back from disk: {missing} old line(s) missing (must be 0); "
+                     "the state file was not touched\n")
+    sys.stdout.write("digest archive: commit the page and every archive file in ONE commit\n")
     return 0
 
 
@@ -367,6 +535,14 @@ def main(argv: list[str] | None = None) -> int:
     clear.add_argument("--days", type=int, default=argparse.SUPPRESS,
                        help="only products changed in the last N days (0 = all)")
     clear.set_defaults(func=command_clear)
+
+    archive = sub.add_parser("archive", help="cut entries older than 7 days to work/archive/ (dry run unless --apply)")
+    archive.add_argument("--days", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    archive.add_argument("--apply", action="store_true", help="write the archives, then the page (default: dry run)")
+    archive.add_argument("--older-than", type=int, default=ARCHIVE_AFTER_DAYS, metavar="DAYS",
+                         help="an entry older than this leaves even when unread (default 7)")
+    archive.add_argument("--allow-dirty", action="store_true", help="apply although the page has uncommitted edits (yours)")
+    archive.set_defaults(func=command_archive)
 
     args = parser.parse_args(argv)
     paths.console_safe()

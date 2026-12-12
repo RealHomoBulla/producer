@@ -25,9 +25,9 @@ import sys
 from datetime import timedelta, timezone
 from pathlib import Path
 
-try:  # Python 3.11+ ships tomllib in the stdlib.
+try:
     import tomllib
-except ModuleNotFoundError:  # pragma: no cover - 3.12 is the stated floor.
+except ModuleNotFoundError:
     tomllib = None  # type: ignore[assignment]
 
 # The repository root, derived from this file: tools/ -> root.  Correct anywhere by construction.
@@ -110,9 +110,9 @@ def owner_language() -> str:
 # owner's copy is the same page under the English name (setup.py --lang en renames the seeds).
 PAGE_NAMES = {
     "ru": {"digest": "ДАЙДЖЕСТ.md", "unanswered": "БЕЗ_ОТВЕТА.md", "checklist": "ЧЕКЛИСТ.md",
-           "brief": "БРИФ.md"},
+           "brief": "БРИФ.md", "promises": "НЕВЫПОЛНЕННЫЕ_ОБЕЩАНИЯ.md"},
     "en": {"digest": "DIGEST.md", "unanswered": "UNANSWERED.md", "checklist": "CHECKLIST.md",
-           "brief": "BRIEF.md"},
+           "brief": "BRIEF.md", "promises": "PROMISES.md"},
 }
 
 
@@ -128,13 +128,7 @@ BRIEF_PAGE = owner_page("brief")
 
 
 def owner_tzinfo():
-    """(tzinfo, warning) for `[project] timezone`.
-
-    Accepts an IANA name (needs tzdata on Windows: `pip install tzdata`) or a fixed offset such as
-    `UTC+02:00`, `+0530` or `GMT-5`, which is what setup.py writes when the OS gives no IANA name.
-    An unknown value falls back to UTC with a warning that the caller shows - never to a
-    hard-coded zone.
-    """
+    r"""(tzinfo, warning) for `[project] timezone`."""
     name = timezone_name().strip()
     try:
         from zoneinfo import ZoneInfo

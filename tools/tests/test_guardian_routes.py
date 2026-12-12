@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -57,7 +58,10 @@ def routes_harness(workdir, **over):
 
 
 def command_of(call) -> str:
-    return _flag(call, "--command") or ""
+    r"""The prefix itself (`TMPDIR`/`CLAUDE_CODE_TMPDIR` -> ~/.cache/producer-suite/tmp) is asserted in
+    ``test_tmp_off_ramdisk.py``, which also proves it is present on every route kind."""
+    raw = _flag(call, "--command") or ""
+    return re.sub(r'(?<![A-Za-z0-9_])(?:TMPDIR|CLAUDE_CODE_TMPDIR)="[^"]*" ?', "", raw)
 
 
 def title_of(call) -> str:
@@ -67,6 +71,7 @@ def title_of(call) -> str:
 # ------------------------------------------------------------------ limit -> switch
 def test_limit_message_hands_the_seat_to_the_next_live_route(workdir):
     g, fake, probes = routes_harness(workdir)
+    probes.failing.add("probe-A")
     old = fake.add("Producer A", screen="You've hit your usage limit")
     g.tick(now=100.0)
     assert not _creates(fake), "one sighting is not enough"
@@ -89,6 +94,7 @@ def test_limit_text_while_the_producer_is_busy_is_ignored(workdir):
 
 def test_limit_seat_is_left_open_until_handover_is_committed(workdir):
     g, fake, probes = routes_harness(workdir)
+    probes.failing.add("probe-A")
     old = fake.add("Producer A", screen="You've hit your usage limit")
     g.tick(now=100.0)
     g.tick(now=160.0)
@@ -102,7 +108,7 @@ def test_limit_seat_is_left_open_until_handover_is_committed(workdir):
 
 def test_route_whose_probe_fails_is_skipped(workdir):
     g, fake, probes = routes_harness(workdir)
-    probes.failing.add("probe-B")
+    probes.failing.update({"probe-A", "probe-B"})  # A really limited (probe fails too), B skipped
     fake.add("Producer A", screen="You've hit your usage limit")
     g.tick(now=100.0)
     g.tick(now=160.0)
