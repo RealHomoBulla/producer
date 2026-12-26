@@ -45,15 +45,15 @@ WORKLOG = """# WORKLOG — append-only journal
 # NOW — gen21 → gen22 · 2026-11-13 13:42 UTC · a date INSIDE a heading opens nothing
 ## Previous NOW (gen11) — an undated heading, still the old section
 
-## gen149 · 2026-11-11 07:2xZ — the mega section
+## gen1 · 2026-11-11 07:2xZ — the mega section
 - intro bullet, dated by the heading above
-- 2026-11-12 ~23:5xZ gen165: a dated bullet under the old heading
-- 2026-11-13 ~23:59Z gen166: the last moment of a day that leaves
-- 2026-11-14 ~00:00Z gen208: the first moment of a day that stays
+- 2026-11-12 ~23:5xZ gen2: a dated bullet under the old heading
+- 2026-11-13 ~23:59Z gen3: the last moment of a day that leaves
+- 2026-11-14 ~00:00Z gen4: the first moment of a day that stays
   continuation of the 14th
 2026-11-15 21:5x gen71: a dated line that is not a bullet
 
-## 2026-11-16 ~08:2xZ gen247 — a fresh section
+## 2026-11-16 ~08:2xZ gen5 — a fresh section
 body of the fresh section
 - 2026-10-31 owner: an October bullet inside the log
 """
@@ -322,7 +322,7 @@ def test_a_unit_opens_on_a_line_that_starts_with_a_date_and_a_date_inside_a_head
     starts = [("" if u.date is None else u.date.isoformat(), u.lines[0]) for u in plan.units]
     assert [d for d, _ in starts] == ["", "2026-11-01", "2026-11-11", "2026-11-12", "2026-11-13", "2026-11-14", "2026-11-15",
                                       "2026-11-16", "2026-10-31"]
-    assert starts[0][1].startswith("# WORKLOG") and starts[2][1].startswith("## gen149 · 2026-11-11") \
+    assert starts[0][1].startswith("# WORKLOG") and starts[2][1].startswith("## gen1 · 2026-11-11") \
         and starts[6][1].startswith("2026-11-15 21:5x gen71")
     old_section = plan.units[1]
     assert any("# NOW — gen21" in line for line in old_section.lines) and any("## Previous NOW" in line for line in old_section.lines)
@@ -332,7 +332,7 @@ def test_a_unit_opens_on_a_line_that_starts_with_a_date_and_a_date_inside_a_head
 def test_the_last_three_calendar_days_stay_and_the_day_before_leaves():
     plan = lm.plan_worklog(WORKLOG, FIRST_KEPT)
     assert verdict_of(plan, "- 2026-11-13 ~23:59Z") == "move" and verdict_of(plan, "- 2026-11-14 ~00:00Z") == "stay"
-    assert verdict_of(plan, "## gen149 · 2026-11-11") == "move" and verdict_of(plan, "## 2026-11-16 ~08:2xZ") == "stay"
+    assert verdict_of(plan, "## gen1 · 2026-11-11") == "move" and verdict_of(plan, "## 2026-11-16 ~08:2xZ") == "stay"
     assert verdict_of(plan, "2026-11-15 21:5x gen71") == "stay" and verdict_of(plan, "# WORKLOG — append-only") == "undated"
 
 
@@ -352,7 +352,7 @@ def test_worklog_units_go_to_the_month_of_their_date_in_the_old_order_and_new_en
     assert "owner: an October bullet" in read(repo, "work/archive/2026-10/WORKLOG_2026-10.md")
     live = read(repo, "work/agents/WORKLOG.md").splitlines()
     assert live[0].startswith("# WORKLOG") and live[2] == lm.PROFILES["worklog"].pointer           # one line under the title
-    assert live.index("- 2026-11-14 ~00:00Z gen208: the first moment of a day that stays") < live.index("## 2026-11-16 ~08:2xZ gen247 — a fresh section")
+    assert live.index("- 2026-11-14 ~00:00Z gen4: the first moment of a day that stays") < live.index("## 2026-11-16 ~08:2xZ gen5 — a fresh section")
 
 
 def test_keep_days_counts_calendar_days_back_from_today_utc(repo):

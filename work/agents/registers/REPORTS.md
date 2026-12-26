@@ -1,4 +1,4 @@
-# REPORTS — every Worker report and where its content went
+# REPORTS — where the content of a report went, when no knowledge page names it
 
 | report | date | what it found (one line) | status | routed to |
 |---|---|---|---|---|

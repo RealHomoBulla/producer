@@ -20,7 +20,7 @@ tab, and never closes a Producer before its `HANDOVER` is committed and the succ
 |---|---|---|
 | start (idempotent, single instance) | `python tools/guardian.py start` | prints `guardian started: pid N` or `already running` |
 | night mode on / off | `python tools/guardian.py autonomy on --objective "…"` / `autonomy off` | `python tools/guardian.py autonomy status` |
-| health | `python tools/guardian.py status` | `Guardian: running`; `STALE` = alive but not ticking; `DEGRADED` = tick errors; `terminal list: UNVERIFIABLE` = Orca unreachable (nothing is touched) |
+| health | `python tools/guardian.py status` | `Guardian: running`; `STALE` = alive but no tick for longer than max(10 min, 10 × interval): a loaded machine makes a tick slow, so do not restart a younger one; `DEGRADED` = tick errors; `terminal list: UNVERIFIABLE` = Orca unreachable (nothing is touched) |
 | stop | `python tools/guardian.py stop` | `guardian stopped` (graceful first, verified kill second; refuses to kill a pid that is not the running instance) |
 | restart after a crash/reboot | `python tools/guardian.py service` prints a Task Scheduler / systemd recipe (`start` every 5 min; the OS lock makes it safe) | `status` after the next tick |
 
@@ -118,6 +118,8 @@ nudge names it (`GUARDIAN: … Roster short: haiku 0/1`). Seats are counted amon
 | `worker_idle_minutes` | 15 | a Worker unchanged this long → named in the nudge |
 | `busy_stuck_minutes` | 30 | a «busy» screen frozen this long is nudged anyway |
 | `seat_max_hours` | 3 | seat age → `ROTATE NOW`; the successor starts only after HANDOVER is committed |
+| `rotate_on_clock` | false | true = seats change at fixed clock times (with 3 hours: 0:00, 3:00, 6:00 …), so the owner knows when; a seat younger than half the period is left for the next time |
+| `ghost_seats_close` | true | close a Claude tab that Orca reopened with `--resume` and that belongs to no task (see §7d) |
 | `rotate_ask_minutes` / `rotate_max_asks` | 15 / 3 | re-ask rate; after the last ask a visible incident, never a hard close |
 | `absent_confirm_ticks` | 2 | a missing Producer must be missing this many good reads in a row |
 | `recover_minutes` | 30 | a limited route is retried after this (or at its parsed reset time) |
@@ -184,6 +186,46 @@ A tab with no Orca task assigned is never reaped (title alone proves nothing). A
 capability and cannot call `worker_done`: close it with `--product`, and settle its Dispatch by hand.
 Proof: `python -m pytest -q tools/tests/test_worker.py -p no:cacheprovider --basetemp <tmp>`.
 
+## 7d. What the Guardian does with tabs and launches on its own
+
+- **Pause all launches.** `python tools/launch_hold.py on` — nothing new starts, running Workers finish, their heavy runs go on;
+  `off` lifts it. `max_workers = 1` is not a pause: it launches again when the last Worker ends.
+- **A tab with no task.** After a crash or a reboot Orca can reopen old Claude tabs (`claude --resume …`). A tab like that which
+  no task, queue row or lead owns, with an empty input line and nothing you typed, is closed after two looks at it. When the
+  Guardian cannot be sure it keeps the tab and logs `incident-ghost-seat-kept`.
+- **A launch that looked dead.** A slow machine can show no sign of life for a while. Before a second try the Guardian checks
+  whether the first tab is alive after all, so one task never gets two Workers.
+- **Busy or idle.** Only the status line of the program counts. A Worker that quotes «esc to interrupt» in its text is not busy.
+- **Its own brief.** Every launch line names the brief of that very row and forbids looking the task up elsewhere. Give each
+  queue title a unique name before the first colon: the Guardian does not start a row whose name is already running.
+- **A finished product.** A row that waits for a report starts as soon as the report exists, also when it is on the branch of
+  the Worker that wrote it.
+- **Order, once a day.** `tools/order_check.py` runs in a process of its own; what it finds is an incident, and the idle Producer
+  gets one line. Why each rule: [ORDER](../../../docs/playbook/ORDER.md).
+- **Your half-written line.** Nothing is typed into an input line that holds text, and not for ten minutes after you wrote.
+- **An open answer.** At a rotation the old tab stays while its turn runs, for twenty minutes at most.
+- **The handover is trimmed by itself.** At a rotation, a clean `HANDOVER.md` above 30 KB is cut to its newest blocks; the older
+  ones move to `work/archive/<YYYY-MM>/` in the same commit. By hand: `python tools/handover_rotate.py --auto`.
+
+## 7e. The heavy line: one computer, many Workers
+
+Test suites, builds and browsers go through `python tools/worker.py heavy --detach --log <file> -- <cmd>`. Two run at a time;
+the others wait in line. The log ends with `heavy: exit=N`.
+
+- `python tools/worker.py heavy --line` shows who runs, who waits, in which place and why.
+- One owner (a task or a tab) holds one slot, so one busy lane cannot fill the line. To give one owner more, write
+  `{"wide": {"<part of the owner's name>": 2}}` into `priority.json` in the slot folder; `{"match": ["<text>"]}` there puts a
+  run first in line, and such a run is not held by the CPU limit (memory and disk limits still hold it).
+- A waiting run keeps its place when the CPU is busy, and it keeps its own copy of the script it was given: you may delete
+  the original. A script that looks for files beside itself runs from where it lies, so keep that folder.
+- Node gets an 8 GB heap in a heavy run unless you set your own size.
+
+## 7f. A second space for another person (optional)
+
+One checkout can serve a second person: `[project] space = "<name>"` in `producer.toml`, the file `.runtime/space`, or
+`PRODUCER_SPACE=<name>` for one command. The tools then use `work/<name>/` for TODO, OPEN, the queue, blitz files and
+unanswered questions. Without the switch everything stays where it is.
+
 ## 8. Read the log
 
 `.runtime/guardian.log`, one line per action: `<time> <kind> <handle> <detail>`.
@@ -208,6 +250,7 @@ Proof: `python -m pytest -q tools/tests/test_worker.py -p no:cacheprovider --bas
 | `incident-rotation-stalled` / `incident-close-deferred` | the old Producer did not commit HANDOVER, so nothing was closed. Ask it to write and commit HANDOVER (or do it), the Guardian continues. |
 | `incident-no-live-route` | every route is limited, probe-failed or disabled. `python tools/guardian.py routes`; fix a key or wait for the reset. |
 | `incident-remote-control-unverified` | `/remote-control` was typed but `/rc` never showed. Open that tab and type `/remote-control` yourself; the Guardian never retypes it. |
+| `incident-ghost-seat-kept` | a reopened tab without a task that the Guardian does not dare to close. Look at it; close it yourself when nothing in it is yours. |
 | `incident-machine-unmeasured` | the RAM/CPU reading failed (PowerShell CIM or `/proc`); limits on that signal do nothing until it reads. Run `python tools/worker.py load` to see the error. |
 | `status`: `STALE` | process alive but hung: `stop`, then `start`. |
 | `stop` says it cannot stop | the pid file does not match the running instance; find the `python … guardian.py supervise` process in the OS task list and end it, then `start`. |

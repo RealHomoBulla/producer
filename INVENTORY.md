@@ -9,7 +9,7 @@ honest about the files and commands it names.
 
 | here | from | what changed |
 |---|---|---|
-| `AGENTS.md` | the source handbook | laws kept: open decisions, repo = master, verify, burn quota to 100 %, commit freely + `--only`, cross-family review every 10th commit (now with a same-family fallback), product-is-a-file, reports→decisions, short questions a/b/c, composer text ≠ owner, subagents OK, climb the ladder, knowledge follows change, keys outside git. New for sharing: **language rule** (owner's language to the owner, English internally), imported-advice intake, change-impact lines, checkable docs. Dropped: every product-specific law |
+| `AGENTS.md` | the source handbook | laws kept: open decisions, repo = master, verify, use the full quota, commit freely + `--only`, cross-family review every 10th commit (now with a same-family fallback), product-is-a-file, reports→decisions, short questions a/b/c, composer text ≠ owner, subagents OK, climb the ladder, knowledge follows change, keys outside git. New for sharing: **language rule** (owner's language to the owner, English internally), imported-advice intake, change-impact lines, checkable docs. Dropped: every product-specific law |
 | `work/agents/orca/START_PROMPT.md` | the source bootstrap | bootstrap/continuity/mailbox/acceptance/write-back loop; Guardian check, promises (`SELF_CHECK.md`), optional hooks |
 | `work/agents/orca/DISPATCH.md` | the source dispatch page | brief template, zones, **worked example of parallel zones**, **risk gates G0–G3**, weaker-seat addendum, blitz brief, commit-review brief |
 | `work/agents/orca/OWNER_SHORTHANDS.md` | the source shorthands | блиц / дайджест / лимиты / ночная вахта / стоп / чекап …, with English equivalents |
@@ -38,6 +38,8 @@ setup/config tests, and Russian owner-page wording in the digest/unanswered test
 | `docs/agents/`, `work/agents/orca/roles/`, `work/agents/orca/templates/` | lead lanes, role cards, templates |
 | `work/agents/orca/FIRST_RUN.md`, `ROTATION.md`, `PRODUCER_CRAFT.md`, `WORKER_CARD.md`, `LEAD_SCHEDULE.md` | method pages |
 | `work/agents/knowledge/SKILL_INTAKE.md`, `UNTRUSTED_CONTENT.md`, `work/agents/state/SVYAZ_MARKS.md` | intake, untrusted text, status marks |
+
+Added later in the same month: `tools/launch_hold.py`, `tools/seats.py`, `tools/commit_mutex.py`, `tools/commit_msg_guard.py`.
 
 Not carried: provider usage logging and morning report, third-party skill texts (licences), second-machine offload.
 

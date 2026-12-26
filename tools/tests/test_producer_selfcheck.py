@@ -77,7 +77,7 @@ def test_guardian_audits_with_free_composer_and_throttles(tmp_path, monkeypatch)
     g = SimpleNamespace(
         project=tmp_path, promise_nudged_at=None, nudged_at={},
         _can_nudge=lambda *_: True, _composer_free=lambda *_: False,
-        _type_checked=lambda _, text: sent.append(text), _action=lambda *args, **kwargs: None,
+        _type_checked=lambda _, text: sent.append(text) or True, _action=lambda *args, **kwargs: None,
     )
     now = promises.SWEEP_SECONDS
     assert not guardian.Guardian._promise_nudge(g, "producer", now)
@@ -87,6 +87,22 @@ def test_guardian_audits_with_free_composer_and_throttles(tmp_path, monkeypatch)
     assert len(sent) == 1 and "producer_selfcheck.py sweep" in sent[0]
     state_io.save_json(state, {"rows": [], "lastSweep": now + 1})
     assert not guardian.Guardian._promise_nudge(g, "producer", now * 2)
+
+
+def test_guardian_does_not_count_an_unconfirmed_nudge(tmp_path):
+    state = tmp_path / promises.STATE.relative_to(promises.paths.PROJECT)
+    state_io.save_json(state, {"rows": [], "lastSweep": 0})
+    sent = []
+    g = SimpleNamespace(
+        project=tmp_path, promise_nudged_at=None, nudged_at={},
+        _can_nudge=lambda *_: True, _composer_free=lambda *_: True,
+        _type_checked=lambda _, text: sent.append(text) or False, _action=lambda *args, **kwargs: None,
+    )
+    now = promises.SWEEP_SECONDS
+    assert not guardian.Guardian._promise_nudge(g, "producer", now)
+    assert len(sent) == 1
+    assert g.promise_nudged_at is None
+    assert g.nudged_at == {}
 
 
 def test_blitz_ready_carries_only_open_owner_questions(tmp_path, monkeypatch):

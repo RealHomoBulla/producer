@@ -51,7 +51,7 @@ class LeadWakeCase(unittest.TestCase):
                                    runtime=self.runtime, project=self.project, clock=lambda: self.now,
                                    sleep=lambda seconds: None)
         self.g._view = lambda handle, fresh=False: self.screens.get(handle, ("", ""))
-        self.g._type = lambda handle, text: self.typed.append((handle, text))
+        self.g._type = lambda handle, text: self.typed.append((handle, text)) or True  # True = the line was sent
         with open(os.path.join(self.runtime, "worker-launches.jsonl"), "w", encoding="utf-8") as stream:
             stream.write(json.dumps({"ok": True, "route": "lead-content", "handle": "term_lead", "task": "task_lead"}) + "\n")
             stream.write(json.dumps({"ok": True, "route": "sonnet-sub-medium", "handle": "term_w", "task": "task_w"}) + "\n")

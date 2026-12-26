@@ -114,7 +114,8 @@ def test_assess_load_blocks_over_each_limit_and_never_on_unmeasured():
 
 # ------------------------------------------------------------------ the nudge
 def test_busy_machine_nudge_tells_the_producer_not_to_open_new(workdir):
-    config = make_config(limits=Limits(max_workers=99, min_free_ram_gb=2.0), roster=[Seat("deepseek", "DS", 2)])
+    config = make_config(limits=Limits(max_workers=99, min_free_ram_gb=2.0), roster=[Seat("deepseek", "DS", 2)],
+                         ghost_seats_close=False)  # the fake Orca has no Dispatch list for the ghost pass to read
     g, fake, _clock = harness(workdir, config, machine=lambda: Machine(1.0, 10.0))
     fake.add("Producer", screen="idle composer")
     fake.add("DS worker 1", screen="busy")

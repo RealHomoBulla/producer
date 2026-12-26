@@ -10,7 +10,8 @@ Write the brief to `.runtime/briefs/<YYYY_MM_DD>/<NAME>.md`; the Orca Task spec 
 
 Every brief carries, in this order:
 
-1. **Product path FIRST** (law 6b): one named file under `work/agents/reports/<topic>/YYYY_MM_DD_<SEAT>_<SUBJECT>.md`;
+1. **Area page and product FIRST** (law 6b): the page in `work/agents/knowledge/` to read before and to correct after; then the
+   product: the commit alone for a small task, or one named file `work/agents/reports/<topic>/YYYY_MM_DD_<SEAT>_<SUBJECT>.md`,
    "append after every established fact, before the next command; negative results too".
 2. **Context**: the owner's words verbatim with the date, the TODO/OPEN row id, what is already known (with paths).
 3. **Action verb and exact deliverable.** The Worker reports and recommends; it never rules an owner decision.
@@ -151,7 +152,7 @@ Text rule: each question = 2–4 short lines of problem (plain words, numbers on
 one line each with its consequence, then your recommendation with one reason. No paths, ids, shas. Read the source BEFORE asking.
 Queue: work/agents/registers/BLITZ<N>_READY.md (made by `python tools/blitz.py new`; its «Сверка» table is the cross-check of the last blitz), Q1… in order; skip any already answered (grep OPEN.md and OWNER_LAST_MESSAGES.md).
 Your ONE writable file: work/agents/registers/BLITZ<N>_ACTIVE.md — per question `## Qn — asked <UTC> (<title>)`, `Options: …`,
-`Answer (<UTC>): «<verbatim>»`; commit after each answer with `git commit --only`. ONE question at a time.
+`Answer (<UTC>): «<verbatim>»`; write it to the file at once, commit every 5 answers and at the close with `git commit --only`. ONE question at a time.
 His «сделай …» here = a request to the Producer: record it verbatim under the current question. No other change while open.
 On «закрыть блиц»: closure section (every answer verbatim, every unanswered Q), commit, worker-done (or DELIVERY-FALLBACK). You never route.
 ```
@@ -159,5 +160,7 @@ On «закрыть блиц»: closure section (every answer verbatim, every un
 ## Queue, roles and templates
 
 Guardian-queued rows: `python tools/guardian.py queue --add --seat <seat> --title "…" --brief <file> --product <file>`.
+The text before the first colon of a title is the row's name, and a row whose name is already running does not start: give every
+row its own (`CRITIQUE-<TOPIC>: …`, not five rows called «critique»).
 Practice roles: [ROLE_DISPATCH](roles/ROLE_DISPATCH.md). Brief templates: [templates](templates/README.md). Every Worker obeys
 [WORKER_CARD](WORKER_CARD.md).

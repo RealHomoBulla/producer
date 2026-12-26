@@ -3,7 +3,7 @@ r"""worker.py - launch a Worker tab WITH PROOF, close only settled ones, reap wh
 
 The Producer's three Worker chores, each of which has cost hours when done by hand:
 
-python tools/worker.py launch --task <task_id> --route <roster name> [--title "..."] [--product <path>]
+python tools/worker.py launch --task <task_id> --route <roster name> [--title "..."] [--brief <path>] [--product <path>]
 python tools/worker.py close  --terminal <handle> [--product <path>]
 python tools/worker.py triage --terminal <handle> --by <your identity> --note "<what was routed>"
 python tools/worker.py reap   [--apply]
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import shutil
 import subprocess
 import json
 import os
@@ -48,8 +49,17 @@ STUCK_SECONDS = 8.0          # wait this long before retrying a paste in the com
 TRANSCRIPT_FILES = 25        # newest Claude transcripts scanned for the task id
 TRANSCRIPT_BYTES = 2_000_000
 LEDGER = "worker-launches.jsonl"
-REINJECT_TEXT = "Your Orca task is {task}. Read the brief your Task spec names COMPLETELY first and execute it exactly."
+REINJECT_TEXT = ("Your Orca task is {task}. Your brief is {brief} and nobody else's: read it COMPLETELY first and "
+                 "execute it exactly.")
+NO_LOOKUP_TEXT = ("That path is your own task and nobody else's: never look your task up in "
+                  "work/agents/registers/WORKER_QUEUE.jsonl, in a .runtime/briefs listing or in an Orca task list — "
+                  "the rows there are other workers' lanes, and taking one burns two seats.")
+BRIEFLESS_TEXT = ("This dispatch names no brief path: read the Task block of YOUR OWN dispatch with "
+                  "`orca orchestration brief --dispatch {ctx}`, and never adopt a brief found in "
+                  "work/agents/registers/WORKER_QUEUE.jsonl, in a .runtime/briefs folder or in an Orca task "
+                  "list.")
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 2, 3
+ADOPTED_DISPATCH = "dispatch+terminal send (adopted task: its Task block may name another brief)"
 
 WORKER_NICE = 10
 NICE_PREFIX = f"renice -n {WORKER_NICE} -p $$ >/dev/null 2>&1; "
@@ -80,14 +90,20 @@ _TOOLS = (main_root() / "tools").as_posix()
 HEAVY_NOTE = (
     "Heavy runs: this machine takes 2 heavy runs at a time unless its slot file says more (full vitest, tsc, vite "
     "build, whole python suites, headless browsers) and your tab gates them by itself. «heavy: waiting in line» is not "
-    "an error. Call the tools by the main tree's absolute path (an older worktree's own copy waits in another line). "
+    "an error. Browser runs use a Chromium installed on this machine (for example Playwright's), never a "
+    "Flatpak or Snap browser: its sandboxed processes cannot be inspected. Call the tools by the main tree's absolute "
+    "path (an older worktree's own copy waits in another line). "
     f"A run that may wait or last: `python3 {_TOOLS}/worker.py heavy --detach --log <file> -- COMMAND`, then read the "
     "log until its last line «heavy: exit=N»; some agent CLIs end their own shell with exit 143 while a command waits. "
     "Changed: a heavy run killed while it waited in line (nothing ran) may be started again; first check that its "
     "process and log are really still, so the same run does not stand in line twice. "
+    "Time in that line does not count against your brief's time box: at night it can be two hours. Never cancel a "
+    "waiting run because of the clock; chain your heavy commands into one script so you wait once, and do other work. "
     f"Allocate a proof copy with `python3 {_TOOLS}/clean_copy.py make <name>` or a Git worktree with "
     f"`python3 {_TOOLS}/clean_copy.py worktree <name>`; node_modules for an existing worktree: "
-    f"`python3 {_TOOLS}/clean_copy.py link <wt>`; never symlink node_modules by hand.")
+    f"`python3 {_TOOLS}/clean_copy.py link <wt>`; never symlink node_modules by hand. "
+    "A copy takes minutes to make: never end your turn while it is being made, wait for it and poll it yourself; "
+    "if it is not ready in 10 minutes, take a worktree instead. Ending a turn without worker_done stalls the lane.")
 
 
 def heavy_prefix(command: str, windows: bool | None = None) -> str:
@@ -130,6 +146,10 @@ MODEL_DISPLAY = {
     "devstral-latest": "Devstral",
     "mistral-medium-3-5": "Mistral Medium 3.5",
     "zai-glm-5-3-flash": "GLM 5.3 Flash",
+    "zai-glm-5-4": "GLM 5.4",
+    "glm-5.4": "GLM 5.4",
+    "mistral-5-flash": "Mistral 5 Flash",
+    "mistral-5-nano": "Mistral 5 Nano",
     "mistral-large-4-0-3": "Mistral Large 4",
     "mistral-large-4": "Mistral Large 4",
     "mistral-large-latest": "Mistral Large",
@@ -406,6 +426,21 @@ def _supervisor_handle(bench: Bench) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _still_coordinates(handle: str, tasks: list[TaskView]) -> bool:
+    r"""A tab that created tasks is kept, except a Worker whose own task and every task it created are over."""
+    over = SETTLED | {"stopped"}
+
+    def ended(task: TaskView) -> bool:
+        return task.status in over or task.dispatch in over
+
+    created = [t for t in tasks if t.created_by == handle]
+    if not created:
+        return False
+    mine = [t for t in tasks if t.assignee == handle]
+    given = any(t.created_by and t.created_by != handle for t in mine)   # a Worker's task comes from somebody else
+    return not (given and all(map(ended, mine)) and all(map(ended, created)))
+
+
 def protected_reason(bench: Bench, row: dict, tasks: list[TaskView] | None = None) -> str | None:
     """Why this tab must never be closed (or counted as a Worker), or None. Title alone is never enough to PROVE a Worker."""
     g, cfg = bench.guardian, bench.config
@@ -416,7 +451,7 @@ def protected_reason(bench: Bench, row: dict, tasks: list[TaskView] | None = Non
         return "the Producer (bound by the Guardian)"
     if handle and handle == _supervisor_handle(bench):
         return "the Producer (producer-supervisor.json activeHandle)"
-    if any(t.created_by == handle for t in tasks or []):
+    if _still_coordinates(handle, tasks or []):
         return "a coordinator tab (it created tasks in this Run)"
     title = str(row.get("title") or "").casefold().strip()
     names = {cfg.producer_title, *(r.title for r in cfg.routes), *cfg.remote_control.titles, "Blitz"}
@@ -891,7 +926,7 @@ def _product_mtime(bench: Bench, product: str | None) -> float | None:
 
 
 def prove_receipt(bench: Bench, handle: str, task: str, *, baseline: str, since: float,
-                  product: str | None = None, product_before: float | None = None) -> Receipt:
+                  product: str | None = None, product_before: float | None = None, brief: str = "") -> Receipt:
     """Wait for proof that the Worker RECEIVED and started its brief; retry a stalled paste at most three times and re-inject at most once."""
     g = bench.guardian
     receipt = Receipt(ok=False)
@@ -927,7 +962,7 @@ def prove_receipt(bench: Bench, handle: str, task: str, *, baseline: str, since:
             enter_count += 1
             last_enter_at = waited
         elif (not stuck and not receipt.reinjected and waited >= bench.receipt_seconds / 2.0):
-            g._type(handle, REINJECT_TEXT.format(task=task))
+            g._type(handle, reinject_text(task, brief))
             receipt.reinjected = True
         if waited >= bench.receipt_seconds:
             receipt.reason = last_state
@@ -1087,34 +1122,380 @@ def admission(bench: Bench, wait: float = 0.0):
 
 
 
+SCRIPT_SUFFIXES = frozenset({".sh", ".bash", ".py", ".js", ".mjs", ".cjs", ".ts", ".cmd", ".bat"})
+SCRIPT_READ_LIMIT = 2_000_000      # a file bigger than this is not read for the own-folder question
+SELF_PATH_RE = re.compile(r"\$0\b|\$\{0[}:%]|\$BASH_SOURCE|__file__|sys\.argv\[0\]|__filename")
+OWN_FOLDER_RE = re.compile(r"__dirname|import\.meta\.url|%~dp0")
+FOLDER_WORD_RE = re.compile(r"dirname|\.parent\b|abspath|realpath|resolve\(\)")
+
+
+def working_folder() -> Path | None:
+    """The folder this run was told to wait in; None when it is gone (tests point this at a folder they remove)."""
+    try:
+        return Path.cwd()
+    except OSError:
+        return None
+
+
+def _script_in(argv: list[str]) -> tuple[int, Path] | None:
+    """The script file the command names, with its place in argv.
+
+    `./x.sh` run by itself, or the file right after its interpreter (`bash x.sh`, `python3 tools/x.py`). A bare word
+    such as `npx` or `tsc` is a program, not a script; a flag is never a script.
+    """
+    for index in (0, 1):
+        if index >= len(argv) or argv[index].startswith("-"):
+            continue
+        word = argv[index]
+        path = Path(word)
+        if index == 0 and "/" not in word and path.suffix.lower() not in SCRIPT_SUFFIXES:
+            continue
+        try:
+            if not path.is_file():
+                continue
+            if path.suffix.lower() in SCRIPT_SUFFIXES:
+                return index, path
+            with open(path, "rb") as fh:
+                if fh.read(2) == b"#!":
+                    return index, path
+        except OSError:
+            continue
+    return None
+
+
+def _own_folder(script: Path) -> bool:
+    """True when the script finds its neighbours through its own path (`dirname "$0"`, `Path(__file__).parent`).
+
+    A copy in another folder would run from there, so such a script cannot be handed a copy at all.
+    """
+    try:
+        with open(script, "rb") as fh:
+            text = fh.read(SCRIPT_READ_LIMIT).decode("utf-8", "replace")
+    except OSError:
+        return False
+    return bool(OWN_FOLDER_RE.search(text) or (SELF_PATH_RE.search(text) and FOLDER_WORD_RE.search(text)))
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _sweep_keep(keep: Path) -> None:
+    """Copies left by runs that are dead: a SIGKILL leaves a run no chance to remove its own."""
+    try:
+        names = sorted(os.listdir(keep))
+    except OSError:
+        return
+    for name in names:
+        match = re.fullmatch(r"(\d+)-\d+", name)
+        if match is None or _pid_alive(int(match.group(1))):
+            continue                    # not a name of this tool, or the run still lives: never remove blindly
+        with contextlib.suppress(OSError):
+            shutil.rmtree(keep / name, ignore_errors=True)
+
+
+def _remember(script: Path, slot_folder: Path) -> Path | None:
+    """A private copy of one script beside the ticket (0700 inside 0700), so a turn hours later still has text to run."""
+    keep = slot_folder / "keep"
+    _sweep_keep(keep)
+    try:
+        keep.mkdir(parents=True, exist_ok=True)
+        os.chmod(keep, 0o700)
+        folder = keep / f"{os.getpid()}-{time.time_ns()}"
+        folder.mkdir(mode=0o700)
+        copy = folder / script.name
+        shutil.copyfile(script, copy)
+        os.chmod(copy, 0o700)
+    except OSError as exc:
+        print(f"heavy: script: no copy of {script} kept ({exc}); the line works as it did before", flush=True)
+        return None
+    print(f"heavy: script: keeping a copy of {script} while this run waits", flush=True)
+    return copy
+
+
+def _forget(copy: Path | None) -> None:
+    """The copy goes when the run ends or is killed (a SIGKILL's is swept by the next run)."""
+    if copy is not None:
+        with contextlib.suppress(OSError):
+            shutil.rmtree(copy.parent, ignore_errors=True)
+
+
+def _at_the_turn(held, argv: list[str], named: tuple[int, Path] | None, copy: Path | None, here: Path) -> int:
+    """Run the command now that the slot is ours: from the folder that was named, with the script's newest text."""
+    folder = working_folder()
+    if folder is None or not folder.is_dir():
+        raise Refused(f"working folder {here} is gone; nothing was started, the slot is free again")
+    if named is None:
+        return held.call(argv)
+    index, script = named
+    if script.exists():
+        print(f"heavy: script: ran {script}, the file itself (its newest text)", flush=True)
+        return held.call(argv)
+    if copy is None or not copy.exists():
+        raise Refused(f"the script {script} is gone and no copy was kept; nothing was started, the slot is free again")
+    print(f"heavy: script: ran the copy kept for the wait ({copy}); {script} itself is gone", flush=True)
+    swapped = list(argv)
+    swapped[index] = str(copy)
+    return held.call(swapped)
+
+
+def with_node_heap(options: str) -> str:
+    """NODE_OPTIONS with an 8 GB heap added, unless the caller already names a size."""
+    if re.search(r"--max[-_]old[-_]space[-_]size", options):
+        return options
+    return f"{options.strip()} --max-old-space-size=8192".strip()
+
+
+LINE_REPEAT_SECONDS = 300.0
+CPU_STARVATION_SECONDS = 600.0
+
+
+def _now_ns() -> int:
+    return time.time_ns()
+
+
+def _when(seconds: float) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(seconds)))
+    except (TypeError, ValueError, OSError):
+        return "?"
+
+
+def _line_sidecars(directory: Path) -> dict[int, dict]:
+    """The capacity/queue records the waiting `worker.py heavy` runs write beside the slot folders."""
+    folder = Path(directory) / "line"
+    out: dict[int, dict] = {}
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = folder / name
+        try:
+            if path.is_symlink():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("pid"), int):
+            continue
+        if not _pid_alive(data["pid"]):
+            with contextlib.suppress(OSError):
+                path.unlink()
+            continue
+        out[data["pid"]] = data
+    return out
+
+
+def _merged_line(bench: Bench) -> list[dict]:
+    """Every waiting run in line order: heavy.py tickets (owner rule included) plus capacity-waiting sidecars."""
+    directory = slots.slot_dir(bench.heavy_dir)
+    sidecars = _line_sidecars(Path(directory))
+    entries: list[dict] = []
+    seen: set[int] = set()
+    for entry in slots.line_entries(directory):
+        item = dict(entry)
+        sidecar = sidecars.pop(entry["pid"], None)
+        item["state"] = (sidecar or {}).get("state") or "queued"
+        item["stored_reason"] = (sidecar or {}).get("reason") or ""
+        if not item.get("command"):
+            item["command"] = (sidecar or {}).get("command") or ""
+        if not item.get("owner"):
+            item["owner"] = (sidecar or {}).get("owner") or ""
+        entries.append(item)
+        seen.add(entry["pid"])
+    for pid, sidecar in sidecars.items():
+        if pid in seen or sidecar.get("state") == "running":
+            continue
+        entries.append({"path": "", "pid": pid, "owner": sidecar.get("owner") or "",
+                        "command": sidecar.get("command") or "", "since": sidecar.get("since") or 0,
+                        "first": bool(sidecar.get("priority")), "state": sidecar.get("state") or "capacity",
+                        "stored_reason": sidecar.get("reason") or ""})
+    entries.sort(key=lambda e: (0 if e.get("first") else 1, e.get("since") or 0, e.get("pid") or 0))
+    return entries
+
+
+def _place_of(bench: Bench, pid: int, since: int, first: bool) -> int:
+    entries = _merged_line(bench)
+    for index, entry in enumerate(entries, 1):
+        if entry.get("pid") == pid:
+            return index
+    key = (0 if first else 1, since, pid)
+    place = 1
+    for entry in entries:
+        if (0 if entry.get("first") else 1, entry.get("since") or 0, entry.get("pid") or 0) < key:
+            place += 1
+    return place
+
+
+def _verdict_reason(verdict) -> str:
+    parts = []
+    for block in (getattr(verdict, "block", None) or []):
+        low = str(block).lower()
+        if "cpu" in low:
+            parts.append(f"CPU ({block})")
+        elif "ram" in low or "memory" in low:
+            parts.append(f"memory ({block})")
+        else:
+            parts.append(str(block))
+    return "; ".join(parts) or str(verdict.text())
+
+
+def _line_reason(entry: dict, holders_now: list[dict], count: int, verdict) -> str:
+    owner = entry.get("owner") or ""
+    for holder in holders_now:
+        if owner and holder.get("owner") == owner:
+            return f"same owner ({owner} holds slot {holder.get('slot')})"
+    if entry.get("state") == "capacity" and entry.get("stored_reason"):
+        return entry["stored_reason"]
+    if entry.get("state") == "same_owner":
+        return entry.get("stored_reason") or "same owner"
+    if len(holders_now) >= count:
+        return f"slots ({len(holders_now)}/{count} busy)"
+    if verdict is not None and getattr(verdict, "busy", False):
+        return _verdict_reason(verdict)
+    if entry.get("stored_reason"):
+        return entry["stored_reason"]
+    return "slots (waiting for a free slot)"
+
+
+def heavy_line(bench: Bench) -> list[str]:
+    """The line as `worker.py heavy --line` prints it: holders and each waiting run's place, owner, command, since,
+    and why it does not start now."""
+    directory = slots.slot_dir(bench.heavy_dir)
+    holders_now = slots.holders(directory)
+    count = slots.slot_count(directory)
+    entries = _merged_line(bench)
+    try:
+        verdict = bench.guardian._launch_gate(0, launch=False)
+    except Exception:              # noqa: BLE001 - a line view must not fail because the gate cannot be read
+        verdict = None
+    lines = [f"heavy line: {len(holders_now)}/{max(count, len(holders_now))} busy, {len(entries)} waiting ({directory})"]
+    for holder in holders_now:
+        owner = holder.get("owner") or "?"
+        command = holder.get("what") or "?"
+        lines.append(f"  slot {holder.get('slot')}: owner {owner}, command {command}, "
+                     f"running since {_when(holder.get('since'))}")
+    for place, entry in enumerate(entries, 1):
+        reason = _line_reason(entry, holders_now, count, verdict)
+        lines.append(f"  place {place}: owner {entry.get('owner') or '?'}, "
+                     f"command {entry.get('command') or '?'}, "
+                     f"waiting since {_when((entry.get('since') or 0) / 1e9)}, reason {reason}")
+    return lines
+
+
+def _cpu_starvation_waiver(bench: Bench, since: int, first_in_line: bool, held) -> bool:
+    """Rule 3: with no heavy run live at all, the first in line starts after ten minutes whatever the CPU says."""
+    if getattr(held, "fd", None) is None:
+        return False
+    if _now_ns() - since < CPU_STARVATION_SECONDS * 1e9:
+        return False
+    if _place_of(bench, os.getpid(), since, first_in_line) != 1:
+        return False
+    mine = os.getpid()
+    return all(holder.get("pid") == mine for holder in slots.holders(slots.slot_dir(bench.heavy_dir)))
+
+
+def _may_start(bench: Bench, verdict, label: str, first_in_line: bool, since: int, held) -> bool:
+    if not verdict.busy:
+        return True
+    if not getattr(verdict, "cpu_only", False):
+        return False               # memory, disk, temp and the worker count stay hard
+    if slots.priority(label, bench.heavy_dir):
+        return True
+    return _cpu_starvation_waiver(bench, since, first_in_line, held)
+
+
 def heavy(bench: Bench, argv: list[str], wait: bool = True) -> int:
     r"""Run a build/test/browser inside one of the two machine-wide heavy slots (tools/heavy.py), waiting in line."""
     if not argv:
         raise Refused("heavy needs a command after --")
+    os.environ["NODE_OPTIONS"] = with_node_heap(os.environ.get("NODE_OPTIONS", ""))
+    if slots.fcntl is not None and slots.inside(directory=bench.heavy_dir):
+        return slots.Held(None).call(argv)     # its place is held already: no second line, no wait for memory
+    here = working_folder()
+    if here is None or not here.is_dir():
+        raise Refused("the folder this tab stands in is gone; nothing was started")
+    named = _script_in(argv)
+    copy = None
+    if named is not None:
+        _index, script = named
+        if _own_folder(script):
+            # it runs from where it lies, as it always did; only a copy of it would look for its neighbours elsewhere
+            print(f"heavy: script: {script} finds its own folder, so no copy is kept: keep that folder until the run ends",
+                  flush=True)
+        else:
+            copy = _remember(script, Path(slots.slot_dir(bench.heavy_dir)))
     path = bench.guardian.runtime / "capacity" / f"{os.getpid()}.json"
-    info = {"pid": os.getpid(), "handle": bench.own_handle, "command": Path(argv[0]).name}
+    directory = Path(slots.slot_dir(bench.heavy_dir))
+    owner = slots.owner_id()
+    label = Path(argv[0]).name
+    command_text = " ".join(str(word) for word in argv)
+    if len(command_text) > 300:
+        command_text = command_text[:297] + "..."
+    info = {"pid": os.getpid(), "handle": bench.own_handle, "command": label, "owner": owner}
+    sidecar = directory / "line" / f"{os.getpid()}.json"
+    since = _now_ns()           # one place in line for the whole wait: a refusal for CPU must not send it to the end
+    first_in_line = bool(slots.priority(label, bench.heavy_dir))
+    last = {"at": 0}
+
+    def publish(state: str, reason: str) -> None:
+        guardian._write_json(sidecar, {"pid": os.getpid(), "owner": owner, "command": command_text,
+                                       "since": since, "state": state, "reason": reason,
+                                       "priority": first_in_line})
+
+    def announce(state: str, reason: str) -> None:
+        publish(state, reason)
+        now = _now_ns()
+        if last["at"] and now - last["at"] < LINE_REPEAT_SECONDS * 1e9:
+            return
+        last["at"] = now
+        place = _place_of(bench, os.getpid(), since, first_in_line)
+        print(f"heavy: line: place {place}, owner {owner}, command {command_text}, "
+              f"waiting since {_when(since / 1e9)}, reason {reason}", flush=True)
+
+    def queue_state(busy_reason: str) -> tuple[str, str]:
+        for holder in slots.holders(directory):
+            if holder.get("owner") == owner:
+                return "same_owner", f"same owner ({owner} holds slot {holder.get('slot')})"
+        detail = busy_reason if busy_reason and busy_reason != "-" else "slots busy"
+        return "queued", f"slots ({detail})"
 
     def waiting(reason: str) -> None:
         guardian._write_json(path, {**info, "status": "waiting", "reason": reason})
+        state, why = queue_state(reason)
+        announce(state, why)
 
     try:
         while True:
             try:
-                with slots.slot(info["command"], directory=bench.heavy_dir, wait=wait, on_wait=waiting) as held:
-                    verdict = bench.guardian._launch_gate(0)
-                    if not verdict.busy:
+                with slots.slot(label, directory=bench.heavy_dir, wait=wait, on_wait=waiting,
+                                since=since, owner=owner) as held:
+                    verdict = bench.guardian._launch_gate(0, launch=False)
+                    if _may_start(bench, verdict, label, first_in_line, since, held):
                         guardian._write_json(path, {**info, "status": "running"})
-                        return held.call(argv)
+                        publish("running", "")
+                        return _at_the_turn(held, argv, named, copy, here)
             except (slots.Busy, slots.Gone) as exc:
                 raise Refused(f"Machine busy ({exc})") from None
             # no headroom: give the slot back while we wait, so a run that can start is not queued behind a sleeper
             if not wait:
                 raise Refused(verdict.text())
-            waiting(verdict.text())
-            print(f"Waiting for capacity: {verdict.text()}", flush=True)
+            announce("capacity", _verdict_reason(verdict))
             time.sleep(guardian.REFILL_SECONDS)
     finally:
         path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            sidecar.unlink()
+        _forget(copy)
 
 
 def detach_heavy(argv: list[str], log: str | None) -> int:
@@ -1134,13 +1515,14 @@ def detach_heavy(argv: list[str], log: str | None) -> int:
 
 
 def launch(bench: Bench, task: str, route: str, *, title: str | None = None, run: str | None = None,
-           product: str | None = None, wait: float = 0.0) -> tuple[int, dict]:
+           product: str | None = None, brief: str | None = None, wait: float = 0.0,
+           adopted: bool = False) -> tuple[int, dict]:
     with admission(bench, wait):
-        return _launch(bench, task, route, title=title, run=run, product=product)
+        return _launch(bench, task, route, title=title, run=run, product=product, brief=brief, adopted=adopted)
 
 
 def _launch(bench: Bench, task: str, route: str, *, title: str | None, run: str | None,
-            product: str | None) -> tuple[int, dict]:
+            product: str | None, brief: str | None = None, adopted: bool = False) -> tuple[int, dict]:
     g = bench.guardian
     lane = guardian.caller_lead(bench.own_handle, g._launch_ledger(), bench.config) if bench.own_handle else ""
     if lane:
@@ -1197,27 +1579,47 @@ def _launch(bench: Bench, task: str, route: str, *, title: str | None, run: str 
     fallback = ""
     coord = _coordinator_handle(bench, run_id)
     from_args = ["--from", coord] if coord else []
-    try:
-        bench.orca("orchestration", "dispatch", "--run", run_id, "--task", task, "--to", handle, "--inject", *from_args, timeout=90)
-    except Exception as exc:  # noqa: BLE001 - reported with the tab handle, never swallowed
-        text = str(exc)
+    if adopted:
+        text = ""
         try:
-            fallback = dispatch_then_type(bench, handle, task, run_id, coord, note=trailer_note(seat))
-        except Exception as inner:  # noqa: BLE001 - the FALLBACK must not crash the launch either
+            fallback = dispatch_then_type(bench, handle, task, run_id, coord, note=trailer_note(seat),
+                                          brief=brief or "", product=product or "")
+        except Exception as inner:  # noqa: BLE001 - a launch reports its failure, never a traceback
             fallback = ""
-            text = f"{text}; the fallback dispatch failed too: {inner}"
+            text = f"adopted task: the typed dispatch failed: {inner}"
         if not fallback:
-            result.update(ok=False, reason=f"dispatch --inject failed: {text}"[:400])
+            result.update(ok=False, reason=(text or "adopted task: dispatch+terminal send typed nothing")[:400])
+            _close_undispatched(bench, handle, result)
             _ledger(bench, result)
             return EXIT_FAILED, result
         result["dispatch"] = fallback
-    receipt = prove_receipt(bench, handle, task, baseline=baseline, since=since, product=product, product_before=before)
+        result["fallback"] = ADOPTED_DISPATCH
+    else:
+        try:
+            bench.orca("orchestration", "dispatch", "--run", run_id, "--task", task, "--to", handle, "--inject", *from_args, timeout=90)
+        except Exception as exc:  # noqa: BLE001 - reported with the tab handle, never swallowed
+            text = str(exc)
+            try:
+                fallback = dispatch_then_type(bench, handle, task, run_id, coord, note=trailer_note(seat),
+                                              brief=brief or "", product=product or "")
+            except Exception as inner:  # noqa: BLE001 - the FALLBACK must not crash the launch either
+                fallback = ""
+                text = f"{text}; the fallback dispatch failed too: {inner}"
+            if not fallback:
+                result.update(ok=False, reason=f"dispatch --inject failed: {text}"[:400])
+                _close_undispatched(bench, handle, result)
+                _ledger(bench, result)
+                return EXIT_FAILED, result
+            result["dispatch"] = fallback
+    result["dispatched"] = True
+    receipt = prove_receipt(bench, handle, task, baseline=baseline, since=since, product=product,
+                            product_before=before, brief=brief or "")
     result.update(ok=receipt.ok, signal=receipt.signal, reason=receipt.reason,
                   enterSent=receipt.enter_sent, reinjected=receipt.reinjected)
     if receipt.ok and not fallback:
         # AFTER the proof: a typed note changes the screen, and the launch must not prove itself.
         result["trailerSent"] = _announce_trailer(bench, handle, seat)
-    if fallback:
+    if fallback and not adopted:
         result["fallback"] = "dispatch+terminal send (agent not recognised by --inject)"
     _ledger(bench, result)
     return (EXIT_OK if receipt.ok else EXIT_FAILED), result
@@ -1235,8 +1637,38 @@ def _existing_dispatch(bench: Bench, task: str, handle: str) -> str:
     return str(dispatch.get("id") or "")
 
 
+def landing_text(ctx: str, task: str, handle: str, brief: str = "", product: str = "", note: str = "") -> str:
+    r"""The whole line a Worker receives when Orca's ``--inject`` is not recognised: ids, its OWN brief, and the chores."""
+    text = f"Orca dispatch {ctx} · task {task}."
+    if brief:
+        text += (f" Your brief is {brief} — read it COMPLETELY first and execute it exactly as written; do not widen"
+                 f" the task. {NO_LOOKUP_TEXT}")
+        if product:
+            text += f" Your product is {product}."
+    else:
+        text += (" " + BRIEFLESS_TEXT.format(ctx=ctx) + " Execute the task title exactly; do not widen the task.")
+    text += (
+        f" Heartbeat every 5 min: orca orchestration send --from {handle} --type heartbeat --subject alive --task-id"
+        f" {task} --dispatch-id {ctx} --phase implementing. When the work is done send exactly once: orca"
+        f" orchestration send --from {handle} --type worker_done --subject '<short status>' --body '<3-sentence"
+        f" summary: what you did, what you found, what is left>' --task-id {task} --dispatch-id {ctx} --outcome"
+        f" succeeded  (--outcome failed if you did not finish). Then stop."
+    )
+    if note:
+        text = f"{text}\n\n{note}"
+    return text
+
+
+def reinject_text(task: str, brief: str = "") -> str:
+    """The short line typed when the first dispatch left no sign of work: it names the same own brief, never a path
+    to go looking for."""
+    if brief:
+        return REINJECT_TEXT.format(task=task, brief=brief)
+    return f"Your Orca task is {task}. Read the Task block of this dispatch COMPLETELY first and execute it exactly."
+
+
 def dispatch_then_type(bench: Bench, handle: str, task: str, run_id: str, coord: str = "",
-                       note: str = "") -> str:
+                       note: str = "", brief: str = "", product: str = "") -> str:
     """Dispatch without ``--inject`` and TYPE the prompt into the pane. Returns the dispatch id, or ""."""
     g = bench.guardian
     if not g.agent_input_available(handle, g._view(handle, fresh=True)[0]):
@@ -1250,16 +1682,7 @@ def dispatch_then_type(bench: Bench, handle: str, task: str, run_id: str, coord:
         ctx = _existing_dispatch(bench, task, handle)
     if not ctx:
         return ""
-    text = (
-        f"Orca dispatch {ctx} · task {task}. Read the brief your Task spec names COMPLETELY first and execute it "
-        f"exactly; do not widen the task. Heartbeat every 5 min: orca orchestration send --from {handle} --type "
-        f"heartbeat --subject alive --task-id {task} --dispatch-id {ctx} --phase implementing. When the work is done "
-        f"send exactly once: orca orchestration send --from {handle} --type worker_done --subject '<short status>' "
-        f"--body '<3-sentence summary: what you did, what you found, what is left>' --task-id {task} --dispatch-id "
-        f"{ctx} --outcome succeeded  (--outcome failed if you did not finish). Then stop."
-    )
-    if note:
-        text = f"{text}\n\n{note}"
+    text = landing_text(ctx, task, handle, brief=brief, product=product, note=note)
     if not g.agent_input_available(handle, g._view(handle, fresh=True)[0]):
         return ""
     bench.orca("terminal", "send", "--terminal", handle, "--text", text, "--enter", "--json", timeout=60)
@@ -1454,7 +1877,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--title")
     p.add_argument("--run")
     p.add_argument("--product", help="repo-relative file the Worker will write; a change counts as proof of work")
+    p.add_argument("--brief", help="repo-relative brief the Worker must execute; typed into the tab verbatim when Orca's --inject is not recognised")
     p.add_argument("--wait", type=float, default=0.0, help="seconds to stand in line for the admission lock (default 0)")
+    p.add_argument("--adopted", action="store_true",
+                   help="the task already existed and was reused (adopted): type the brief instead of trusting the Task block it was created with")
     p.add_argument("--receipt-seconds", type=float, default=RECEIPT_SECONDS)
     p = sub.add_parser("close", help="close one SETTLED Worker tab")
     p.add_argument("--terminal", required=True)
@@ -1475,6 +1901,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("heavy", help="run a heavy command in one of the two machine-wide slots (waits in line)")
     p.add_argument("--wait", action="store_true", help="wait in line (the default; kept for old briefs)")
     p.add_argument("--no-wait", action="store_true", help="refuse instead of waiting")
+    p.add_argument("--line", action="store_true",
+                   help="print the heavy line: holders and each waiting run's place, owner, command, since and reason")
     p.add_argument("--detach", action="store_true", help="start it in its own session and return at once (needs --log)")
     p.add_argument("--log", help="--detach: the file that takes the run's output and its «heavy: exit=N» line")
     p.add_argument("--report-exit", action="store_true", help=argparse.SUPPRESS)
@@ -1489,6 +1917,9 @@ def main(argv: list[str] | None = None, bench: Bench | None = None) -> int:
         bench = bench or make_bench()
         if args.command == "heavy":
             command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+            if args.line:
+                print("\n".join(heavy_line(bench)))
+                return EXIT_OK
             if args.detach:
                 return detach_heavy(command, args.log)
             if not args.report_exit:
@@ -1505,7 +1936,8 @@ def main(argv: list[str] | None = None, bench: Bench | None = None) -> int:
             return code
         if args.command == "launch":
             bench.receipt_seconds = args.receipt_seconds
-            code, result = launch(bench, args.task, args.route, title=args.title, run=args.run, product=args.product, wait=args.wait)
+            code, result = launch(bench, args.task, args.route, title=args.title, run=args.run, product=args.product,
+                                  brief=args.brief, wait=args.wait, adopted=args.adopted)
             _print_result(code, result)
             return code
         if args.command == "close":

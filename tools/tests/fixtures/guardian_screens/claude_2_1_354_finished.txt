@@ -1,0 +1,22 @@
+  text 23
+  text 24
+✻ Cogitated for 12m 35s · done 1:07 AM
+❯ text 25
+  text 26
+● text 27
+  text 28
+  text 29
+  text 30
+  text 31
+  text 32
+  text 33
+✻ Churned for 51s · done 1:08 AM
+  text 34
+● text 35
+  text 36
+  text 37
+✻ Brewed for 20s · done 1:16 AM · 1 message hidden (/focus to show)
+──────────────────────────────────────────────────────────────────────────────
+❯
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

@@ -8,6 +8,9 @@ Each entry is symptom → cause → fix. These are cross-platform operating note
 - A scoped `git commit --only -- <path>` includes another agent's unstaged edits in the same file → `--only` stages the whole working-tree file → inspect `git -c core.fsmonitor=false diff --numstat -- <path>` before committing; split or wait if counts exceed your changes.
 - Shared history appears to move underneath a commit → another seat committed on the same branch → add a new corrective commit; never amend, reset, force-push, or rewrite shared history.
 
+- Every `git gc` dies after minutes and gigabytes, loose objects pile up → a tree object was built by hand with a wrong file mode → never use `hash-object -t tree`, `--literally` or `mktree --missing`; build a commit through a private `GIT_INDEX_FILE` with `git update-index --cacheinfo` and `git write-tree`, and run `git fsck --no-dangling` on it first.
+- Two agents commit in the same second and get each other's message → git keeps one message file per repository → `python tools/knowledge_gate.py install` adds a commit lock and a message check.
+
 ## Shells and processes
 
 - `pkill -f` or `pgrep -f` kills or finds the command currently running the check → the pattern appears in the shell's own command line → match by exact executable and inspect its working directory; signal a verified PID.

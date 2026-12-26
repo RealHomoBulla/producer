@@ -1,10 +1,13 @@
 """State repair and independent maintenance, with fake Orca only."""
 import json
+import os
+import time
+from pathlib import Path
 
 import pytest
 
 import guardian
-from test_guardian import harness, make_config, workdir
+from test_guardian import harness, load_verdict, make_config, workdir
 
 
 BAD_SECTIONS = [
@@ -61,7 +64,7 @@ def test_maintenance_failure_cannot_skip_reap_or_refill(workdir, monkeypatch, br
 
     monkeypatch.setattr(g, broken, lambda *a: (_ for _ in ()).throw(RuntimeError("broken maintenance")))
     monkeypatch.setattr(g, "_spawn", fake_spawn)
-    monkeypatch.setattr(g, "load_verdict", lambda n: type("Verdict", (), {"busy": False})())
+    monkeypatch.setattr(g, "load_verdict", load_verdict)  # the real LoadVerdict: an open gate
     monkeypatch.setattr(g, "_seat_status", lambda others: seen.append("refill") or [])
     g._maintenance_step([{"handle": "worker"}], 1000)
     assert seen == ["reap", "refill"]
@@ -125,15 +128,58 @@ def test_repeat_incident_keeps_last_frame_for_long_exception(workdir):
     assert len(incident["detail"]) <= 200
 
 
+def isolate_status(g, workdir, monkeypatch, reaper_root):
+    """Status reloads the saved state in a new Guardian. Keep that reader on the harness project."""
+    project = workdir / "proj"
+    assert g.project == project and g.runtime == workdir
+    monkeypatch.setattr(guardian.paths, "PROJECT", project)
+    monkeypatch.setattr(guardian.paths, "RUNTIME", workdir)
+    monkeypatch.delenv("GUARDIAN_RUNTIME", raising=False)
+    monkeypatch.setattr(guardian, "load_config", lambda: g.config)
+    monkeypatch.setattr(guardian.disk_guard, "free_gb", lambda path: 200.0)
+
+    def no_launch(*args, **kwargs):
+        pytest.fail("status tried to start a process")
+
+    monkeypatch.setattr(guardian.subprocess, "Popen", no_launch)
+    # Check before the first read, including the backup listing and import-bound device paths.
+    assert guardian.paths.PROJECT == project
+    assert guardian.runtime_dir() == workdir
+    assert guardian.disk_guard.CACHE_ROOT == reaper_root / "suite"
+    assert Path(guardian.CHILD_WT_ROOT) == reaper_root / "lanes"
+    assert Path(guardian.load_config().disk.backup_root) == reaper_root / "dirt-backup"
+
+    queue = project / guardian.WORKER_QUEUE
+    assert queue == project / "work/agents/registers/WORKER_QUEUE.jsonl"
+    queue.parent.mkdir(parents=True, exist_ok=True)
+    queue.write_text('{"id":"local","seat":"fixture"}\n', encoding="utf-8")
+    g.state["queueWait"] = {"local": "synthetic hold"}
+    g._save_state(required=True)
+
+    # A status reader must never consult the host process table or use the real Orca defaults.
+    real_guardian = guardian.Guardian
+    monkeypatch.setattr(guardian, "_pid_alive", lambda pid: False)
+
+    def status_guardian(config, *, runtime):
+        assert runtime == workdir and config is g.config
+        reader = real_guardian(config, runtime=runtime, orca=g.orca, git_runner=g.git_runner,
+                               popen=no_launch)
+        assert reader.project == project
+        return reader
+
+    monkeypatch.setattr(guardian, "Guardian", status_guardian)
+
+
 @pytest.mark.parametrize("section,bad,default", [BAD_SECTIONS[i] for i in (0, 3, 6, 9, 12, 15)])
-def test_status_displays_repairs_before_reading_sections(workdir, monkeypatch, capsys, section, bad, default):
+def test_status_displays_repairs_before_reading_sections(workdir, monkeypatch, capsys, section, bad, default,
+                                                        _reaper_temp_root):
     g, _fake, _clock = harness(workdir, make_config(), autonomy=False)
     g.state[section] = bad
-    g._save_state()
-    monkeypatch.setattr(guardian, "runtime_dir", lambda: g.runtime)
-    monkeypatch.setattr(guardian, "load_config", lambda: g.config)
+    isolate_status(g, workdir, monkeypatch, _reaper_temp_root)
     assert guardian.command_status(guardian.build_parser().parse_args(["status"])) == 0
-    assert "state-repaired" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert f"state-repaired reset malformed section: {section}" in output
+    assert "row local fixture waits: synthetic hold" in output
 
 
 def test_queue_view_repairs_malformed_records(workdir, monkeypatch, capsys):

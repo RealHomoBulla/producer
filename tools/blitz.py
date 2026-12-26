@@ -15,7 +15,7 @@ REGISTERS = paths.AGENT_REGISTERS
 READY_RE = re.compile(r"^BLITZ(\d+)_READY(?:_[^/]*)?\.md$")
 ACTIVE_RE = re.compile(r"^BLITZ(\d+)_ACTIVE\.md$")
 QUESTION_RE = re.compile(r"^#{2,3}\s*Q(\d+)\b(.*)$")
-ANSWER_RE = re.compile(r"^\s*(?:\*\*)?(?:Answer|Ответ)\b[^:\n]*:(?:\*\*)?\s*(.*)$", re.IGNORECASE)
+ANSWER_RE = re.compile(r"^\s*(?:\*\*)?(?:Answer|Ответ)\b(?:\s*\([^)\n]*\))?[^:\n]*:(?:\*\*)?\s*(.*)$", re.IGNORECASE)
 CLOSURE_LINE_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:BLITZ\s*\d*\s*[^\w\s]*\s*)?"
     r"(?:CLOSURE|CLOSED|ЗАКРЫТИЕ|ЗАКРЫТО|ЗАКРЫТ)\b", re.IGNORECASE)
@@ -63,7 +63,7 @@ def parse_questions(path: Path, blitz: int) -> list[Question]:
         answer = ANSWER_RE.match(line)
         if answer and current is not None:
             text = answer.group(1).strip().strip("«»").strip()
-            if text and not text.startswith(("<", "…")):
+            if text and not text.startswith(("<", "…")) and text.strip("_* ").lower() not in ("(pending)", "pending"):
                 current.answer = text
     return questions
 
@@ -515,7 +515,7 @@ def command_status(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--registers", default=str(REGISTERS), help=argparse.SUPPRESS)
+    parser.add_argument("--registers", default=str(paths.todo_register().parent), help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
     new = sub.add_parser("new", help="create the next BLITZ<N>_READY.md and its cross-check table")
     new.add_argument("--template", default=None, help="template file (default: BLITZ_READY_TEMPLATE.md beside the READY files)")

@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from pathlib import Path
 from datetime import datetime, timezone
 
 import owner_text
@@ -35,10 +36,28 @@ import ruling_gate
 import state_io
 
 PROJECT = paths.PROJECT
-STATE = paths.UNANSWERED_STATE
-# Lives in `work/` root beside the digest, not under agents/registers/: he is the only reader
-# who matters here, and a page among internal registers is a page he does not find.
-PAGE = paths.UNANSWERED_PAGE
+
+
+def __getattr__(name: str):
+    r"""Lives in `work/` root beside the digest, not under agents/registers/: he is the only reader
+    who matters here, and a page among internal registers is a page he does not find."""
+    if name == "STATE":
+        return paths.unanswered_state()
+    if name == "PAGE":
+        return paths.unanswered_page()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _state() -> Path:
+    """The state path in use: a module-level `STATE` override (tests), else the active space's own."""
+    override = globals().get("STATE")
+    return override if isinstance(override, Path) else paths.unanswered_state()
+
+
+def _page() -> Path:
+    override = globals().get("PAGE")
+    return override if isinstance(override, Path) else paths.unanswered_page()
+
 
 PRIORITY = {"P0": "🔴", "P1": "🟠", "P2": "🟡", "P3": "🟢"}
 
@@ -46,8 +65,10 @@ QUOTED_PHRASE = re.compile(r"«([^«»]*)»|\"([^\"]*)\"")
 
 
 def quotes_him(reason: str) -> bool:
-    return any(len((m.group(1) or m.group(2) or "").strip()) >= 2
-               for m in QUOTED_PHRASE.finditer(reason or ""))
+    def his(text: str) -> bool:
+        text = text.strip()
+        return len(text) >= 2 or text.lower() in ("а", "б", "в", "г", "a", "b", "c", "d")
+    return any(his(m.group(1) or m.group(2) or "") for m in QUOTED_PHRASE.finditer(reason or ""))
 
 
 def now() -> str:
@@ -57,13 +78,13 @@ def now() -> str:
 def load() -> dict:
     """The question register. A corrupt file raises StateCorrupt - it is never replaced by an empty
     register (that would erase every open question without a trace)."""
-    state = state_io.load_json(STATE, {"rows": []})
+    state = state_io.load_json(_state(), {"rows": []})
     state.setdefault("rows", [])
     return state
 
 
 def save(state: dict) -> None:
-    state_io.save_json(STATE, state)
+    state_io.save_json(_state(), state)
 
 
 def next_id(rows: list[dict]) -> str:
@@ -114,7 +135,7 @@ def command_add(args: argparse.Namespace) -> int:
         sys.stdout.write(ruling_gate.format_report(gate) + "\n")
         return 1
 
-    with state_io.locked(STATE):
+    with state_io.locked(_state()):
         return _add_locked(args, gate, supersedes, supersedes_reason,
                            false_positive, false_positive_reason)
 
@@ -156,7 +177,7 @@ def _add_locked(args, gate, supersedes, supersedes_reason, false_positive, false
 
 
 def command_close(args: argparse.Namespace) -> int:
-    with state_io.locked(STATE):
+    with state_io.locked(_state()):
         return _close_locked(args)
 
 
@@ -248,13 +269,14 @@ def render() -> None:
                        f"{cell(row.get('reason') or '') or '—'} |")
 
     out.append("")
-    PAGE.parent.mkdir(parents=True, exist_ok=True)
-    PAGE.write_text("\n".join(out) + "\n", encoding="utf-8")
+    page = _page()
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
 def command_render(_args: argparse.Namespace) -> int:
     render()
-    sys.stdout.write(f"wrote {PAGE.relative_to(PROJECT)}\n")
+    sys.stdout.write(f"wrote {_page().relative_to(PROJECT)}\n")
     return 0
 
 

@@ -26,6 +26,9 @@ def modes(text: str) -> dict:
 
 
 def main(argv, root: Path = ROOT) -> int:
+    if any(arg in ("-h", "--help") for arg in argv[1:]):
+        print(__doc__)
+        return 0
     toml, hold = root / "producer.toml", root / ".runtime" / "load_mode.hold"
     mode = argv[1] if len(argv) > 1 else "status"
     text = toml.read_text(encoding="utf-8")

@@ -37,6 +37,64 @@ def workdir():
         yield Path(directory)
 
 
+def _check_lane_root(actual, reaper_root):
+    # Compare lexically. Even resolving a bad path would touch the host.
+    if Path(actual) != reaper_root / "lanes":
+        pytest.fail(f"sleep recovery escaped the fixture lane root: {actual}")
+
+
+def _no_process(*args, **kwargs):
+    pytest.fail("sleep recovery tried to start a real process")
+
+
+@pytest.fixture(autouse=True)
+def _sleep_host(monkeypatch, _reaper_temp_root, workdir):
+    """Keep the real maintenance decisions, with no host inventory, Git or reaper effects."""
+    project = workdir / "proj"
+    suite = _reaper_temp_root / "suite"
+
+    def empty_pass(repo, runtime, *, cache_root=suite, **kwargs):
+        if (repo, runtime, cache_root) != (project, workdir, suite):
+            pytest.fail("sleep recovery passed a non-fixture project, runtime or cache to maintenance")
+        return {}
+
+    def disk_tick(cache, repo, runtime, cfg, *, lane_root, **kwargs):
+        _check_lane_root(lane_root, _reaper_temp_root)
+        empty_pass(repo, runtime, cache_root=cache)
+        return {"free": 200, "warn": False, "block": "", "removed": []}
+
+    def lane_pass(repo, runtime, *, root, cache_root, **kwargs):
+        _check_lane_root(root, _reaper_temp_root)
+        return empty_pass(repo, runtime, cache_root=cache_root)
+
+    def fake_reap(self, argv, tag, now, line=""):
+        if tag != "reap" or Path(argv[1]) != project / "tools" / "worker.py":
+            pytest.fail("unexpected worker process in sleep recovery")
+        return True
+
+    # The file imports share these dependencies, but each has its own globals and Guardian class.
+    disk = guardian.disk_guard
+    monkeypatch.setattr(disk, "guard_tick", disk_tick)
+    monkeypatch.setattr(disk, "orca_worktrees_pass", lane_pass)
+    monkeypatch.setattr(disk, "stray_worktrees_pass",
+                        lambda cache, repo, runtime, cfg, **kw: empty_pass(repo, runtime, cache_root=cache))
+    monkeypatch.setattr(disk, "merged_branches_pass", empty_pass)
+    monkeypatch.setattr(guardian.paths, "resolve_run", lambda: "fixture-run")
+    monkeypatch.setattr(guardian.subprocess, "Popen", _no_process)
+    monkeypatch.delenv("PRODUCER_MAILBOX_DIR", raising=False)
+
+    def isolate(mod):
+        monkeypatch.setattr(mod, "AGENT_TMP_DIR", str(_reaper_temp_root / "agent-tmp"))
+        monkeypatch.setattr(mod, "headless_browser_rows", lambda **kw: [])
+        monkeypatch.setattr(mod, "_pid_alive", lambda pid: False)
+        monkeypatch.setattr(mod, "_process_cwd_inside", lambda path: False)
+        monkeypatch.setattr(mod, "reap_stale_index_lock", lambda repo, now: None)
+        monkeypatch.setattr(mod.Guardian, "_spawn", fake_reap)
+
+    isolate(guardian)
+    return isolate
+
+
 class Probes:
     def __init__(self) -> None:
         self.failing: set[str] = set()
@@ -49,7 +107,7 @@ class Probes:
 
 def build(mod, workdir: Path, *, roster=None):
     """A Guardian of module ``mod`` on routes A (best) and B, autonomy ON, fake Orca, scripted probes."""
-    config = make_config(roster=roster or [])
+    config = make_config(roster=roster or [], keys_file_raw=str(workdir / "empty.env"))
     config.routes = [
         Route("A", "cmd-A", title="Producer A", agent="claude", probe="probe-A", limit_patterns=["usage limit"]),
         Route("B", "cmd-B", title="Producer B", agent="claude", probe="probe-B", limit_patterns=["usage limit"]),
@@ -63,7 +121,8 @@ def build(mod, workdir: Path, *, roster=None):
     fake, clock, probes = FakeOrca(), Clock(100.0), Probes()
     g = mod.Guardian(
         config, orca=fake, clock=clock, runtime=runtime, project=project, sleep=clock.advance, git_runner=NoGit(),
-        probe_runner=probes,
+        probe_runner=probes, popen=_no_process, machine=lambda: mod.Machine(free_ram_gb=16, cpu_percent=10),
+        temp_probe=lambda: mod.TempProbe(ok=True, directory=str(runtime)),
         tmp_usage_probe=lambda: guardian.TmpUsage(ok=True, used=10, size=100, quota=0, limit=100, pct=10.0))
     g.project_posix = PROJECT
     return g, fake, probes
@@ -517,7 +576,7 @@ def test_recover_hold_is_persisted_for_the_next_run(workdir):
 
 
 # ------------------------------------------------------------------ mutants: one broken line each, scenario must go red
-def _mutant(tmp_path: Path, old: str, new: str):
+def _mutant(tmp_path: Path, old: str, new: str, monkeypatch):
     source = GUARDIAN_SRC.read_text(encoding="utf-8")
     assert source.count(old) == 1, f"mutation anchor must occur exactly once: {old!r} ({source.count(old)})"
     path = tmp_path / "guardian_mutant.py"
@@ -525,8 +584,10 @@ def _mutant(tmp_path: Path, old: str, new: str):
     name = f"guardian_mutant_{abs(hash(old)) % 10**8}"
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
+    monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
+    # A fresh import reinitializes this constant independently of conftest's patched guardian.
+    module.CHILD_WT_ROOT = guardian.CHILD_WT_ROOT
     return module
 
 
@@ -606,11 +667,11 @@ MUTANTS = [
 
 
 @pytest.mark.parametrize("ident, old, new, scenario", MUTANTS, ids=[m[0] for m in MUTANTS])
-def test_mutant_goes_red(tmp_path, monkeypatch, ident, old, new, scenario):
-    mutant = _mutant(tmp_path, old, new)
-    work = tmp_path / "work"
-    work.mkdir()
+def test_mutant_goes_red(tmp_path, monkeypatch, _reaper_temp_root, _sleep_host, workdir, ident, old, new, scenario):
+    mutant = _mutant(tmp_path, old, new, monkeypatch)
+    _check_lane_root(mutant.CHILD_WT_ROOT, _reaper_temp_root)
+    _sleep_host(mutant)
     # scenarios that take (mod, workdir, monkeypatch) get the fixture; the rest run without it
-    args = (mutant, work, monkeypatch) if scenario.__code__.co_argcount == 3 else (mutant, work)
+    args = (mutant, workdir, monkeypatch) if scenario.__code__.co_argcount == 3 else (mutant, workdir)
     with pytest.raises(AssertionError):
         scenario(*args)

@@ -9,6 +9,9 @@ hosts the agent tabs), **Git**, **Python 3.11+** and **Claude Code** with a subs
 for English owner pages) · 4) `python tools/guardian.py start` — the Producer tab opens and asks what you want built. Owner
 pages and the Producer's talk are in the language you choose in setup (default Russian); everything internal is English.
 
+**What it cost us to learn** — [the playbook](docs/playbook/README.md): order in the repository, mistakes of running many assistants,
+usage, models, branches, testing. One page each, with the mistake, its price and what stops it now.
+
 ## If you are an AI assistant asked to set this up
 
 Follow these steps exactly, in order; do not guess. Speak to the user in their language, keep messages short.
@@ -39,7 +42,32 @@ Follow these steps exactly, in order; do not guess. Speak to the user in their l
    `work/БРИФ.md` (`BRIEF.md` for an English owner). Never run two Producers for one project at the same time.
 7. **Always:** commit exact paths (`git commit --only -m "…" -- <paths>`), keep keys outside the repo, and put anything the
    owner must decide into `work/agents/registers/OPEN.md` — not into a long chat message. `setup.py` leaves the tree dirty
-   on purpose: commit `producer.toml` and the new files under `work/agents/state/` it wrote as the project's first commit.
+   on purpose: commit `producer.toml` and the new files it wrote under `work/` as the project's first commit. A commit
+   made from an agent's terminal needs an authorship trailer — `Co-Authored-By: <model name> <noreply@...>` or, when a
+   person wrote it, `Authored-By: human` — which the installed hook asks for.
+
+## What's new since 2026-12-12
+
+In plain words, for someone who has never used this:
+
+- **Order from the first day.** Setup lays down a small knowledge index and caps; once a day one check names what is out of order:
+  a dead link, a report nobody placed, a page nobody finds, a file too large, a finished branch nobody joined.
+- **Your half-written line is safe**, and a tab that is answering you is not closed.
+- **You can pause.** `python tools/launch_hold.py on` starts nothing new while the running agents finish; `off` goes on.
+- **Fixed change times.** The Producer is replaced by a fresh one every few hours so it does not get tired. With
+  `rotate_on_clock = true` this happens at the same clock times every day.
+- **Fewer strange tabs.** After a reboot, old tabs that belong to no task are closed; a slow start no longer opens a second
+  Worker for the same task; every Worker is told exactly which brief is its own.
+- **A fair line for heavy work.** Tests and builds wait in one line. `python tools/worker.py heavy --line` shows it. Nobody
+  loses their place, and one agent cannot take every slot.
+- **Agents do not mix up commits.** Two agents that commit in the same second can no longer swap their messages
+  (`python tools/knowledge_gate.py install`; your own Git hooks are never replaced).
+- **Copies are cleaned more carefully.** A project copy with unsaved or unfinished work in it is backed up first, or kept.
+- **Quick answers.** `python tools/seats.py` shows which models are set up; `python tools/context_index.py find <words>` shows
+  your earlier decisions first.
+- **English owners** get an English handbook: setup now also rewrites the page names inside the documents.
+
+Details: [GUARDIAN.md](work/agents/knowledge/GUARDIAN.md) §7d–7f.
 
 ## What's new since 2026-10
 
@@ -48,6 +76,22 @@ Follow these steps exactly, in order; do not guess. Speak to the user in their l
 - **Machine safety**: clean copies and worktrees (`tools/clean_copy.py`), a heavy-run gate (`tools/worker.py heavy`), disk reaper, load modes (`tools/load_mode.py`).
 - **Owner method**: blitz cross-check, unanswered and promises pages, digest archive, «связь» status digest, commit-review gate over product commits, monthly archives (`tools/register_archive.py`, `tools/log_months.py`), day batch (`tools/day_batch.py`).
 - **Method pages**: Producer craft, Worker card, rotation, first run, role cards, brief and report templates, skill intake.
+
+## Что нового с 12 декабря
+
+- **Чему нас научила работа со многими ассистентами** — [страницы с ошибками, их ценой и защитой](docs/playbook/README.md) (по-английски).
+- **Порядок с первого дня.** Раз в день проверка называет мёртвые ссылки, забытые отчёты и ветки, слишком большие файлы.
+- **Недописанная тобой строка в безопасности**, а вкладка, которая тебе отвечает, не закрывается.
+- **Пауза.** `python tools/launch_hold.py on` — новые воркеры не стартуют, начатое доделывается; `off` — дальше.
+- **Смена продюсера по часам.** `rotate_on_clock = true` в `producer.toml` — свежий продюсер приходит в одно и то же время.
+- **Меньше странных вкладок.** После перезагрузки ничьи старые вкладки закрываются сами, а на одну задачу не выходят двое.
+- **Честная очередь тяжёлых проверок.** `python tools/worker.py heavy --line` показывает, кто идёт, кто ждёт и почему.
+- **Коммиты не путаются.** Два агента, которые коммитят одновременно, больше не меняются подписями.
+- **Копии проекта убираются бережнее.** Копия с несохранённой работой сначала попадает в запас или остаётся.
+- **Быстрые справки.** `python tools/seats.py` — какие модели настроены; `python tools/context_index.py find <слова>` — сначала
+  прежние решения.
+
+Подробно (по-английски): [GUARDIAN.md](work/agents/knowledge/GUARDIAN.md), разделы 7d–7f.
 
 ## Что нужно установить
 

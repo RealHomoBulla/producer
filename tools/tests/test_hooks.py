@@ -208,3 +208,42 @@ def test_production_guard_is_silent():
     import hooks as _h
     src = open(_h.__file__, encoding="utf-8").read()
     assert "STOP_GUARD_SILENT = True" in src
+
+
+# ------------------------------------------------------------------ turn stamps
+def _stamp(project, event, handle="term_p", session="s1", at=100.0, monkeypatch=None):
+    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", handle)
+    monkeypatch.setattr(hooks, "epoch", lambda: at)
+    monkeypatch.setattr(hooks, "read_payload", lambda: {"prompt": "hello", "session_id": session})
+    return (hooks.command_owner_message if event == "prompt" else hooks.command_stop_guard)()
+
+
+def test_a_prompt_opens_the_turn_and_a_stop_closes_it(project, monkeypatch, capsys):
+    _arm(project, rows=0)
+    runtime = project / ".runtime"
+    assert _stamp(project, "prompt", at=100.0, monkeypatch=monkeypatch) == 0
+    assert hooks.turn_open(runtime, "term_p", 130.0) is True
+    assert _stamp(project, "stop", at=140.0, monkeypatch=monkeypatch) == 0
+    assert hooks.turn_open(runtime, "term_p", 141.0) is False
+    assert hooks.owner_wrote_recently(runtime, "term_p", 141.0) is True, "a stop does not erase when the owner wrote"
+    assert capsys.readouterr().out == ""
+
+
+def test_a_blocked_stop_keeps_the_turn_open(project, monkeypatch, capsys):
+    _arm(project, rows=2)
+    _stamp(project, "prompt", monkeypatch=monkeypatch)
+    _stamp(project, "stop", at=110.0, monkeypatch=monkeypatch)
+    assert '"block"' in capsys.readouterr().out
+    assert hooks.turn_open(project / ".runtime", "term_p", 111.0) is True
+
+
+def test_a_worker_tab_leaves_no_stamp_and_a_failed_write_blocks_nobody(project, monkeypatch, capsys):
+    _arm(project, rows=0)
+    _stamp(project, "prompt", handle="term_worker", monkeypatch=monkeypatch)
+    _stamp(project, "stop", handle="term_worker", monkeypatch=monkeypatch)
+    assert not (project / ".runtime" / "turns").exists()
+    (project / ".runtime" / "turns").write_text("a file where the folder should be", encoding="utf-8")
+    assert _stamp(project, "prompt", monkeypatch=monkeypatch) == 0
+    assert _stamp(project, "stop", monkeypatch=monkeypatch) == 0
+    assert "turn-stamp" in json.loads(hooks.STATUS_FILE.read_text(encoding="utf-8"))
+    assert hooks.turn_open(project / ".runtime", "term_p", 101.0) is False

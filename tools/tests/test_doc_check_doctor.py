@@ -95,3 +95,24 @@ def test_doctor_is_read_only_and_every_problem_row_names_its_fix(tmp_path, monke
     rows = producer.doctor_checks()
     assert all(fix for level, _what, fix in rows if level in ("FAIL", "WARN"))
     assert sorted(p.name for p in tmp_path.rglob("*")) == before  # it never writes anything
+
+
+def test_a_folder_git_ignores_is_not_read_whatever_repository_the_caller_names(tmp_path, monkeypatch):
+    import subprocess
+    from _gitenv import clean_git_env
+    root = _tree(tmp_path / "repo", {".gitignore": "vendor/\n", "AGENTS.md": "text\n",
+                                     "vendor/README.md": "Run `python tools/gone.py`.\n"})
+    subprocess.run(["git", "init", "-q", str(root)], check=True, env=clean_git_env())
+    subprocess.run(["git", "init", "-q", str(tmp_path / "decoy")], check=True, env=clean_git_env())
+    assert doc_check.check(root) == []
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "decoy" / ".git"))
+    assert doc_check.check(root) == []
+
+
+def test_a_markdown_link_needs_the_very_file_not_its_other_language_twin(tmp_path):
+    """After an English setup `[brief](work/БРИФ.md)` was a dead link that the language alias hid."""
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / "BRIEF.md").write_text("# Brief\n", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("[brief](work/БРИФ.md) `work/БРИФ.md` [ok](work/BRIEF.md#goal) [web](https://e.org)\n"
+                                        "```\n[sample](nowhere.md)\n```\n", encoding="utf-8")
+    assert doc_check.check(tmp_path) == ["AGENTS.md: links to work/БРИФ.md which does not exist"]

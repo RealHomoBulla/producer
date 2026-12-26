@@ -1,11 +1,15 @@
 """worker.py: launch with proof of receipt, load backoff, close only settled Workers, reap. Against a fake Orca."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -256,7 +260,7 @@ def test_a_paste_that_never_arrived_gets_one_short_reinjection(workdir):
     code, result = worker.launch(bench, "task_1", "sonnet", run=RUN)
     assert code == 0 and result["reinjected"] and not result["enterSent"]
     typed = [_flag(c, "--text") for c in fake.calls if c[:2] == ["terminal", "send"] and "--text" in c]
-    assert worker.REINJECT_TEXT.format(task="task_1") in typed
+    assert worker.reinject_text("task_1") in typed
     assert len([t for t in typed if "Orca task is task_1" in t]) == 1, "one reinjection, not a loop"
 
 
@@ -319,6 +323,9 @@ def test_dispatch_failure_is_reported_with_the_tab_handle(workdir):
     fake.task("task_1")
     code, result = worker.launch(bench, "task_1", "sonnet", run=RUN)
     assert code == worker.EXIT_FAILED and "dispatch --inject failed" in result["reason"] and result["handle"]
+    # the empty tab is closed, not left holding the seat.
+    assert result.get("closed") is True
+    assert any(c[:2] == ["terminal", "close"] and result["handle"] in c for c in fake.calls)
 
 
 @pytest.mark.parametrize("exit_when", ["create", "inject-error", "inject-success"])
@@ -618,6 +625,26 @@ def test_reap_is_dry_by_default_and_apply_closes_only_settled_unprotected_tabs(w
     assert [_flag(c, "--terminal") for c in _closes(fake)] == [done]
 
 
+def test_reap_closes_a_worker_that_once_made_a_task_when_all_of_it_is_over(workdir):
+    """Used to be red: one task of its own made a delivered Worker a «coordinator» for ever."""
+    bench, fake, _clock, _git = make(workdir)
+    over = fake.add("Sonnet 1", screen="idle")
+    fake.task("t_over", status="completed", assignee=over)
+    fake.task("t_over_child", status="completed", created_by=over)
+    waits = fake.add("Sonnet 2", screen="idle")
+    fake.task("t_waits", status="completed", assignee=waits)
+    fake.task("t_waits_child", status="dispatched", created_by=waits)
+    chief = fake.add("Chief", screen="idle")
+    fake.task("t_chief_child", status="completed", created_by=chief)
+    for task in ("t_over", "t_waits"):
+        deliver(bench, task)
+    rows = {row["handle"]: row for row in worker.reap(bench, run=RUN, apply=True)}
+    assert rows[over].get("closed") is True, rows[over]
+    assert rows[waits]["action"] == "keep" and "coordinator" in rows[waits]["why"], "its own task still runs"
+    assert rows[chief]["action"] == "keep" and "coordinator" in rows[chief]["why"], "no Worker task: never proven a Worker"
+    assert [_flag(c, "--terminal") for c in _closes(fake)] == [over]
+
+
 def test_cli_close_and_reap_report_refusals_with_exit_3(workdir, capsys):
     bench, fake, _clock, _git = make(workdir)
     producer = fake.add("Producer", screen="idle")
@@ -735,7 +762,7 @@ def test_a_command_that_only_mentions_the_seat_folder_is_not_read(tmp_path):
 
 
 def test_a_prefixed_seat_command_still_resolves_its_folder_model(tmp_path):
-    """L700: `python3 tools/opencode_variant.py set medium && cd tools/opencode_seats/<dir> && opencode`."""
+    """`python3 tools/opencode_variant.py set medium && cd tools/opencode_seats/<dir> && opencode`."""
     _seat_dir(tmp_path, "seat-x", {"model": "prov/a", "provider": {"prov": {"models": {"a": {"id": "m"}}}}})
     prefixed = "python3 tools/opencode_variant.py set medium && cd tools/opencode_seats/seat-x && opencode --auto"
     assert worker.opencode_seat_model(prefixed, tmp_path) == "m"
@@ -804,7 +831,8 @@ def test_two_heavy_jobs_run_and_a_running_one_never_holds_the_launch_gate(workdi
     r"""two slots machine-wide."""
     bench, fake, _clock, _git = make(workdir)
     fake.task("task_1")
-    others = [worker.slots.acquire("someone else", directory=bench.heavy_dir, pid=999_999_990 + i) for i in range(2)]
+    others = [worker.slots.acquire("someone else", directory=bench.heavy_dir, pid=999_999_990 + i,
+                                   owner=f"task:other{i}") for i in range(2)]
     with pytest.raises(worker.Refused, match="both heavy slots"):
         worker.heavy(bench, ["third"], False)
     os.close(others.pop())
@@ -1105,3 +1133,532 @@ def test_a_triaged_failed_worker_that_left_a_shell_prompt_closes(workdir):
     assert row["action"] == "close" and row["closed"] is True
     assert "triaged as task:failed" in row["why"]
     assert "proves a Worker" in row["why"], "the shell is the proof the agent CLI is gone"
+
+
+# -------------------------------------------------
+OWN_BRIEF = ".runtime/briefs/2026-01-14/batch-a/LANE_ONE.md"
+OWN_PRODUCT = "work/agents/reports/qa/2026_01_14_LANE_ONE.md"
+
+
+def test_the_launch_line_carries_its_own_brief_verbatim_and_forbids_the_search():
+    line = worker.landing_text("ctx_1", "task_1", "term_1", brief=OWN_BRIEF, product=OWN_PRODUCT, note="Commit attribution: seat note")
+    assert OWN_BRIEF in line
+    assert OWN_PRODUCT in line and "Commit attribution: seat note" in line
+    assert "Read the brief your Task spec names" not in line, "the sentence that sent the Worker looking"
+    assert worker.NO_LOOKUP_TEXT in line and "WORKER_QUEUE.jsonl" in line
+    assert worker.NO_LOOKUP_TEXT not in worker.landing_text("ctx", "task", "term"), (
+        "a brief-less row still names where its own Task block lives")
+
+
+def test_a_brief_less_line_points_at_its_own_task_block_and_never_at_a_folder():
+    line = worker.landing_text("ctx_x", "task_x", "term_x")
+    assert "orca orchestration brief --dispatch ctx_x" in line, "the one command that prints its own Task block"
+    assert "Read the brief your Task spec names" not in line
+    assert "WORKER_QUEUE.jsonl" in line and "never adopt a brief" in line
+
+
+def test_the_reinjection_names_the_same_brief_and_never_a_search():
+    assert OWN_BRIEF in worker.reinject_text("task_1", OWN_BRIEF)
+    assert "Task block of this dispatch" in worker.reinject_text("task_7")
+
+
+def test_the_fallback_types_the_brief_when_inject_is_not_recognised(workdir):
+    """The path the incident took: `dispatch --inject` is not recognised (no_agent_detected), so the tab is typed into.
+    That typed text is the ONLY thing the Worker sees, and it must carry the brief it was launched for."""
+    bench, fake, _clock, _git = make(workdir)
+    fake.task("task_1", title="Apply the 3 reads")
+    plain = fake.__call__
+
+    def inject_fails(*args, **kwargs):
+        if args[:2] == ("orchestration", "dispatch") and "--inject" in args:
+            raise guardian.orca_cli.OrcaCliError("no_agent_detected")
+        out = plain(*args, **kwargs)
+        if args[:2] == ("orchestration", "dispatch"):        # real Orca answers with the dispatch it made
+            out = {"ok": True, "result": {"dispatch": {"id": "ctx_test"}}}
+        if args[:2] == ("terminal", "send") and "--text" in args:   # a real TUI submits what it is handed
+            fake.screens[_flag(args, "--terminal")] = "banner" + NL + BUSY
+        return out
+
+    bench.orca = bench.guardian.orca = inject_fails
+    code, result = worker.launch(bench, "task_1", "sonnet", run=RUN, brief=OWN_BRIEF, product=OWN_PRODUCT)
+    assert code == 0 and result["fallback"].startswith("dispatch+terminal send"), result
+    typed = [_flag(call, "--text") for call in fake.calls if call[:2] == ["terminal", "send"] and "--text" in call]
+    assert typed, "the fallback typed nothing into the tab"
+    assert OWN_BRIEF in typed[0] and OWN_PRODUCT in typed[0], typed[0]
+    assert "Read the brief your Task spec names" not in typed[0]
+
+
+def test_the_cli_carries_brief_from_the_queue_row_to_the_text():
+    """`worker.py launch --brief <path>` is the seam the Guardian fills from the queue row (worker argv)."""
+    parser = worker.build_parser()
+    args = parser.parse_args(["launch", "--task", "t", "--route", "r", "--brief", OWN_BRIEF])
+    assert args.brief == OWN_BRIEF
+    assert parser.parse_args(["launch", "--task", "t", "--route", "r"]).brief is None
+
+
+def test_an_adopted_task_is_typed_its_own_brief_instead_of_its_stale_task_block(workdir):
+    """when Orca's `--inject` IS recognised, the tab reads the Orca Task
+    block — the `--spec` the task was CREATED with. The Guardian ADOPTS an in-flight task instead of minting a
+    duplicate, and an adopted task keeps its spec (`task-update` writes notes and status only), while the register
+    holds 39 title keys with more than one brief. On that path `--brief` was dead, so an adopted Worker could read
+    another brief with nothing to contradict it. A launch that knows its task was adopted must type the brief."""
+    bench, fake, _clock, _git = make(workdir)
+    fake.task("task_1", title="Apply the 3 reads", status="ready")
+    plain = fake.__call__
+
+    def inject_works(*args, **kwargs):
+        out = plain(*args, **kwargs)
+        if args[:2] == ("orchestration", "dispatch"):
+            out = {"ok": True, "result": {"dispatch": {"id": "ctx_test"}}}
+        if args[:2] == ("terminal", "send") and "--text" in args:   # a real TUI submits what it is handed
+            fake.screens[_flag(args, "--terminal")] = "banner" + NL + BUSY
+        return out
+
+    bench.orca = bench.guardian.orca = inject_works
+    code, result = worker.launch(bench, "task_1", "sonnet", run=RUN, brief=OWN_BRIEF, product=OWN_PRODUCT,
+                                 adopted=True)
+    assert code == 0, result
+    dispatches = [call for call in fake.calls if call[:2] == ["orchestration", "dispatch"]]
+    assert dispatches, "the adopted launch did not dispatch at all"
+    assert all("--inject" not in call for call in dispatches), (
+        "an adopted task carries the spec it was created with; --inject would hand the tab that stale Task block")
+    typed = [_flag(call, "--text") for call in fake.calls if call[:2] == ["terminal", "send"] and "--text" in call]
+    assert typed, "the brief never reached the adopted tab"
+    assert OWN_BRIEF in typed[0] and OWN_PRODUCT in typed[0], typed[0]
+    assert "Read the brief your Task spec names" not in typed[0]
+
+
+def test_the_cli_carries_the_adoption_flag():
+    """`--adopted` is the seam the Guardian fills when it reuses an in-flight task for its queue line."""
+    parser = worker.build_parser()
+    assert parser.parse_args(["launch", "--task", "t", "--route", "r", "--adopted"]).adopted is True
+    assert parser.parse_args(["launch", "--task", "t", "--route", "r"]).adopted is False
+
+# ---------------------------------------------------------------
+# A run can wait two hours for a slot; the lane that queued it ends and deletes its scratch, and the turn then names a
+# script that is gone, so the wait was for nothing. Every test here uses this test's own slot folder (bench.heavy_dir).
+
+
+def _script(folder, name, text, mode=0o700):
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / name
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def _lane_ends(monkeypatch, meanwhile):
+    """The lane's scratch goes once the ticket is taken and the run waits; `meanwhile` is what that does."""
+    real = worker.slots.slot
+
+    @contextlib.contextmanager
+    def waiting_while_the_lane_ends(*args, **kw):
+        with real(*args, **kw) as held:
+            meanwhile()                       # this is the two hours in line
+            yield held
+
+    monkeypatch.setattr(worker.slots, "slot", waiting_while_the_lane_ends)
+
+
+def test_a_waiting_run_keeps_the_script_it_was_given(workdir, monkeypatch, capfd):
+    """The lane ends while the run waits: the copy kept beside the ticket runs, and the log says which one ran."""
+    bench, *_ = make(workdir)
+    script = _script(workdir / "lane-scratch", "tsc.sh", "#!/bin/sh\necho kept-script-ran\n")
+    real = worker.slots.Held.call
+    seen = {}
+
+    def record_the_turn(held, argv):
+        seen["argv"] = list(argv)
+        seen["copy_mode"] = Path(argv[1]).stat().st_mode & 0o777
+        seen["keep_mode"] = Path(argv[1]).parent.parent.stat().st_mode & 0o777
+        return real(held, argv)
+
+    monkeypatch.setattr(worker.slots.Held, "call", record_the_turn)
+    _lane_ends(monkeypatch, lambda: shutil.rmtree(script.parent))
+    assert worker.heavy(bench, ["sh", str(script)], False) == 0
+    out = capfd.readouterr().out
+    assert "kept-script-ran" in out, "the run that waited two hours had nothing to run"
+    assert seen["argv"][1] != str(script) and "keep" in seen["argv"][1], seen["argv"]
+    assert f"ran the copy kept for the wait ({seen['argv'][1]})" in out, "the log must say which one ran"
+    assert seen["copy_mode"] == 0o700 and seen["keep_mode"] == 0o700, "the copy is private"
+    assert not list((bench.heavy_dir / "keep").glob("*/tsc.sh")), "the copy goes when the run ends"
+
+
+def test_a_script_edited_while_it_waited_runs_its_new_text(workdir, monkeypatch, capfd):
+    """The file itself is what runs while it stands there: a waiting run never runs the older text."""
+    bench, *_ = make(workdir)
+    script = _script(workdir / "lane", "ci.sh", "#!/bin/sh\necho old-text\n")
+    _lane_ends(monkeypatch, lambda: script.write_text("#!/bin/sh\necho new-text\n", encoding="utf-8"))
+    assert worker.heavy(bench, ["sh", str(script)], False) == 0
+    out = capfd.readouterr().out
+    assert "new-text" in out and "old-text" not in out, "the older text ran"
+    assert f"ran {script}, the file itself" in out, "the log must say which one ran"
+
+
+def test_a_script_that_asks_for_its_own_folder_runs_from_where_it_lies(workdir, capfd):
+    """It worked before copies existed, so it is not refused: no copy is kept and the log says its folder must stay."""
+    bench, *_ = make(workdir)
+    script = _script(workdir / "lane", "run.sh", '#!/bin/sh\ncd "$(dirname "$0")" && exec sh ./build.sh\n')
+    _script(workdir / "lane", "build.sh", "#!/bin/sh\necho neighbour-ran\n")
+    assert worker.heavy(bench, ["sh", str(script)], False) == 0
+    said = capfd.readouterr().out
+    assert "neighbour-ran" in said and "no copy is kept" in said, said
+    assert not list((bench.heavy_dir / "keep").glob("*")) if bench.heavy_dir else True
+
+
+def test_a_working_folder_gone_at_the_turn_is_said_at_once_and_the_slot_freed(workdir, monkeypatch):
+    """The folder this run waited in was deleted too: one plain line, nothing started, the slot is free again."""
+    bench, *_ = make(workdir)
+    here = workdir / "lane"
+    here.mkdir()
+    monkeypatch.setattr(worker, "working_folder", lambda: here)
+    _lane_ends(monkeypatch, lambda: shutil.rmtree(here))
+    monkeypatch.setattr(worker.slots.Held, "call", lambda *_a: pytest.fail("nothing may start in a folder that is gone"))
+    with pytest.raises(worker.Refused) as caught:
+        worker.heavy(bench, ["fixture"], False)
+    said = str(caught.value)
+    assert f"working folder {here} is gone" in said and "\n" not in said, said
+    assert worker.slots.holders(bench.heavy_dir) == [], "a run that cannot start must not hold the slot"
+
+
+def test_a_script_gone_with_no_copy_left_is_refused_at_the_turn(workdir, monkeypatch):
+    """The copy itself was removed (a killed run, a swept folder): one plain line, and the slot goes back."""
+    bench, *_ = make(workdir)
+    script = _script(workdir / "lane", "tsc.sh", "#!/bin/sh\ntrue\n")
+
+    def both_gone():
+        shutil.rmtree(bench.heavy_dir / "keep", ignore_errors=True)
+        shutil.rmtree(script.parent)
+
+    _lane_ends(monkeypatch, both_gone)
+    monkeypatch.setattr(worker.slots.Held, "call", lambda *_a: pytest.fail("nothing to run"))
+    with pytest.raises(worker.Refused) as caught:
+        worker.heavy(bench, ["sh", str(script)], False)
+    said = str(caught.value)
+    assert f"the script {script} is gone" in said and "\n" not in said, said
+    assert worker.slots.holders(bench.heavy_dir) == [], "the slot is freed, not held by a run that cannot start"
+
+
+def test_a_copy_left_by_a_killed_run_is_swept_and_a_living_run_keeps_its_own(workdir):
+    """A run killed with SIGKILL cannot remove its own copy; the next run takes it, and never a living run's."""
+    bench, *_ = make(workdir)
+    keep = bench.heavy_dir / "keep"
+    dead = keep / f"{999_999_960}-1"
+    living = keep / f"{os.getpid()}-2"
+    for folder in (dead, living):
+        folder.mkdir(parents=True)
+        (folder / "x.sh").write_text("true\n", encoding="utf-8")
+    worker._sweep_keep(keep)
+    assert not dead.exists(), "a dead run's copy is taken by the next run"
+    assert living.exists(), "a living run's copy stays"
+
+
+# ---------------------------------------------------------------
+# One owner holds at most one heavy slot; its second run waits in the line, keeps its place and others pass it;
+# `worker.py heavy --line` prints the line; and the CPU brake cannot starve the line for ever while no heavy run is
+# live. Every test uses this test's own slot folder (bench.heavy_dir), never the machine's line.
+
+HEAVY_CHILD = r'''
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, os.environ["PRODUCER_TEST_TOOLS"])
+import worker, guardian
+
+KIND = os.environ.get("PRODUCER_TEST_VERDICT", "open")
+BLOCK = {"open": [], "cpu": ["CPU 98.1% > 90%"], "ram": ["free RAM 1 GB < 3 GB"]}[KIND]
+CPU = BLOCK[0] if KIND == "cpu" else ""
+
+class Guard:
+    runtime = Path(os.environ["PRODUCER_TEST_RUNTIME"])
+    def _launch_gate(self, *a, **k):
+        return guardian.LoadVerdict(block=list(BLOCK), cpu_reason=CPU)
+
+class Bench:
+    guardian = Guard()
+    own_handle = ""
+    heavy_dir = Path(os.environ["PRODUCER_TEST_HEAVY"])
+
+def call(held, argv):
+    Path(os.environ["PRODUCER_TEST_MARK"]).write_text("started", encoding="utf-8")
+    hold = float(os.environ.get("PRODUCER_TEST_HOLD_SECONDS", "0"))
+    if hold:
+        time.sleep(hold)
+    return 0
+worker.slots.Held.call = call
+sys.exit(worker.heavy(Bench(), ["fixture"], True))
+'''
+
+
+class _StillWaiting(Exception):
+    """The waiting run was still blocked when the test stopped the clock."""
+
+
+def _heavy_child(workdir, bench, owner, mark, verdict="open", hold=0.0):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("PRODUCER_HEAVY_PRIORITY", worker.slots.HELD_ENV, "ORCA_TASK_ID")}
+    env.update(PRODUCER_TEST_TOOLS=str(TOOLS), PRODUCER_TEST_RUNTIME=str(bench.guardian.runtime),
+               PRODUCER_TEST_HEAVY=str(bench.heavy_dir), PRODUCER_TEST_MARK=str(mark), PRODUCER_TEST_VERDICT=verdict,
+               PRODUCER_TEST_HOLD_SECONDS=str(hold), ORCA_TASK_ID=owner, PRODUCER_HEAVY_GATE="off")
+    return subprocess.Popen([sys.executable, "-c", HEAVY_CHILD], cwd=str(workdir), env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+
+def _stop_child(proc):
+    if proc is None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(proc.pid, signal.SIGCONT)
+    if proc.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(Exception):
+        proc.communicate(timeout=5)
+
+
+def _wait_for(condition, what, seconds=10.0):
+    end = time.time() + seconds
+    while time.time() < end:
+        if condition():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def _sidecar(bench, proc):
+    path = bench.heavy_dir / "line" / f"{proc.pid}.json"
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def test_a_second_run_of_one_owner_waits_in_the_line_and_another_owner_passes(workdir, monkeypatch):
+    """Rule 1: the same owner's second run does not take the free slot; another owner's run does."""
+    bench, *_ = make(workdir)
+    monkeypatch.setattr(bench.guardian, "_launch_gate", lambda *a, **k: guardian.LoadVerdict())
+    seen = []
+    monkeypatch.setattr(worker.slots.Held, "call", lambda _held, argv: seen.append(list(argv)) or 0)
+    monkeypatch.setenv("ORCA_TASK_ID", "task_alpha")
+    first = worker.slots.acquire("npx", directory=bench.heavy_dir, pid=999_999_970)
+    try:
+        with pytest.raises(worker.Refused, match="same owner"):
+            worker.heavy(bench, ["fixture"], False)
+        assert seen == [], "the second run of the same owner must not take a free slot"
+        monkeypatch.setenv("ORCA_TASK_ID", "task_beta")
+        assert worker.heavy(bench, ["fixture"], False) == 0
+        assert seen == [["fixture"]], "another owner passes the waiting run"
+    finally:
+        os.close(first)
+
+
+def test_a_second_run_waits_while_others_pass_and_keeps_its_place(workdir, monkeypatch):
+    """Rule 1: blocked by its own owner, another owner starts first; when the owner's slot ends the old place holds."""
+    bench, *_ = make(workdir)
+    monkeypatch.setattr(bench.guardian, "_launch_gate", lambda *a, **k: guardian.LoadVerdict())
+    monkeypatch.setenv("ORCA_TASK_ID", "task_alpha")
+    alpha = worker.slots.acquire("npx", directory=bench.heavy_dir, pid=999_999_971)
+    monkeypatch.setenv("ORCA_TASK_ID", "task_other")
+    other = worker.slots.acquire("tsc", directory=bench.heavy_dir, pid=999_999_972)
+    procs = []
+    try:
+        mark_a, mark_b, mark_c = workdir / "a.started", workdir / "b.started", workdir / "c.started"
+        a2 = _heavy_child(workdir, bench, "task_alpha", mark_a)
+        procs.append(a2)
+        _wait_for(lambda: _sidecar(bench, a2).get("state") == "same_owner", "the second alpha run to wait")
+        b = _heavy_child(workdir, bench, "task_beta", mark_b, hold=60.0)
+        procs.append(b)
+        os.close(other)                                      # a slot frees: another owner passes alpha's second run
+        _wait_for(lambda: mark_b.exists(), "the other owner to pass the waiting run")
+        assert not mark_a.exists(), "the same owner's second run must wait while its owner holds a slot"
+        c = _heavy_child(workdir, bench, "task_gamma", mark_c)
+        procs.append(c)
+        _wait_for(lambda: len(worker.slots.waiting(bench.heavy_dir)) == 2, "the later owner to queue")
+        line = "\n".join(worker.heavy_line(bench))
+        assert "place 1: owner task:task_alpha" in line and "reason same owner" in line, line
+        assert "place 2: owner task:task_gamma" in line and "reason slots" in line, line
+        os.kill(c.pid, signal.SIGSTOP)                       # freeze the later waiter so the race is not a race
+        os.close(alpha)                                      # the owner's slot ends: alpha's second run keeps its place
+        _wait_for(lambda: mark_a.exists(), "the waiting run to keep its place after its owner's slot ended")
+        assert not mark_c.exists(), "the later waiter did not jump over the kept place"
+        a2.wait(timeout=10)
+        assert a2.returncode == 0
+    finally:
+        for proc in procs:
+            _stop_child(proc)
+
+
+def test_a_heavy_run_inside_a_heavy_run_of_the_same_owner_goes_on_under_its_parent_slot(workdir, monkeypatch):
+    """Rule 1: never a deadlock; an inner run of the same owner goes on under the slot its parent holds."""
+    bench, *_ = make(workdir)
+    monkeypatch.setenv("ORCA_TASK_ID", "task_alpha")
+    monkeypatch.setattr(bench.guardian, "_launch_gate", lambda *a, **k: guardian.LoadVerdict())
+    seen = []
+
+    def call(_held, argv):
+        if argv == ["outer"]:
+            assert worker.heavy(bench, ["inner"], False) == 0, "the inner heavy run of the same owner deadlocked"
+            seen.append("outer")
+        else:
+            seen.append("inner")
+        return 0
+
+    monkeypatch.setattr(worker.slots.Held, "call", call)
+    assert worker.heavy(bench, ["outer"], False) == 0
+    assert seen == ["inner", "outer"]
+    assert worker.slots.holders(bench.heavy_dir) == []
+
+
+def test_a_heavy_run_inside_a_held_place_does_not_wait_for_memory(workdir, monkeypatch):
+    """Two places stood still for an hour: each held its slot while the run inside it stood in line again."""
+    bench, *_ = make(workdir)
+    verdicts = [guardian.LoadVerdict()]
+    monkeypatch.setattr(bench.guardian, "_launch_gate",
+                        lambda *a, **k: verdicts.pop() if verdicts else pytest.fail("the inner run asked for memory again"))
+    monkeypatch.setattr(worker.slots.Held, "call",
+                        lambda _held, argv: worker.heavy(bench, ["inner"], False) if argv == ["outer"] else 6)
+    assert worker.heavy(bench, ["outer"], False) == 6
+
+
+def test_heavy_line_prints_place_owner_command_waiting_since_and_reason(workdir, monkeypatch, capfd):
+    """Rule 2: `worker.py heavy --line` names each waiter's place, owner, command, since and why it waits."""
+    bench, *_ = make(workdir)
+    monkeypatch.setattr(bench.guardian, "_launch_gate", lambda *a, **k: guardian.LoadVerdict())
+    monkeypatch.setenv("ORCA_TASK_ID", "task_alpha")
+    alpha = worker.slots.acquire("npx", directory=bench.heavy_dir, pid=999_999_973)
+    procs = []
+    try:
+        mark_a, mark_b = workdir / "a.started", workdir / "b.started"
+        a2 = _heavy_child(workdir, bench, "task_alpha", mark_a)
+        procs.append(a2)
+        _wait_for(lambda: _sidecar(bench, a2).get("state") == "same_owner", "the same owner waiter")
+        assert worker.main(["heavy", "--line"], bench=bench) == 0
+        out = capfd.readouterr().out
+        assert "place 1: owner task:task_alpha" in out, out
+        assert "command fixture" in out and "waiting since " in out, out
+        assert "reason same owner" in out, out
+    finally:
+        for proc in procs:
+            _stop_child(proc)
+        os.close(alpha)
+    monkeypatch.setattr(bench.guardian, "_launch_gate",
+                        lambda *a, **k: guardian.LoadVerdict(block=["CPU 98.1% > 90%"], cpu_reason="CPU 98.1% > 90%"))
+    cpu = _heavy_child(workdir, bench, "task_cpu", workdir / "cpu.started", verdict="cpu")
+    try:
+        _wait_for(lambda: _sidecar(bench, cpu).get("state") == "capacity", "the CPU-blocked waiter")
+        assert worker.main(["heavy", "--line"], bench=bench) == 0
+        out = capfd.readouterr().out
+        assert "place 1: owner task:task_cpu" in out and "reason CPU" in out, out
+    finally:
+        _stop_child(cpu)
+    monkeypatch.setattr(bench.guardian, "_launch_gate",
+                        lambda *a, **k: guardian.LoadVerdict(block=["free RAM 1 GB < 3 GB"], cpu_reason=""))
+    ram = _heavy_child(workdir, bench, "task_ram", workdir / "ram.started", verdict="ram")
+    try:
+        _wait_for(lambda: _sidecar(bench, ram).get("state") == "capacity", "the memory-blocked waiter")
+        assert worker.main(["heavy", "--line"], bench=bench) == 0
+        out = capfd.readouterr().out
+        assert "place 1: owner task:task_ram" in out and "reason memory" in out, out
+    finally:
+        _stop_child(ram)
+
+
+def test_a_waiting_run_repeats_its_reason_every_five_minutes_with_its_place(workdir, monkeypatch, capfd):
+    """Rule 2: a waiting run prints its place and reason, then every five minutes, never every minute."""
+    bench, *_ = make(workdir)
+    cpu = "CPU 98.1% > 90%"
+    monkeypatch.setattr(bench.guardian, "_launch_gate",
+                        lambda *a, **k: guardian.LoadVerdict(block=[cpu], cpu_reason=cpu))
+    monkeypatch.setattr(worker.slots.Held, "call", lambda _held, argv: 0)
+    monkeypatch.setattr(worker, "CPU_STARVATION_SECONDS", 10_000.0)
+    monkeypatch.setenv("ORCA_TASK_ID", "task_wait")
+    clock = {"now": 1_700_000_000_000_000_000}
+    monkeypatch.setattr(worker, "_now_ns", lambda: clock["now"])
+    sleeps = {"n": 0}
+
+    def sleep(_seconds):
+        sleeps["n"] += 1
+        clock["now"] += 60_000_000_000                       # one minute per pass of the wait loop
+        if sleeps["n"] > 10:
+            raise _StillWaiting()
+
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+    with pytest.raises(_StillWaiting):
+        worker.heavy(bench, ["fixture"], True)
+    lines = [line for line in capfd.readouterr().out.splitlines() if line.startswith("heavy: line:")]
+    assert len(lines) == 3, lines                       # at 0, 5 and 10 minutes of waiting
+    for line in lines:
+        assert "place 1" in line and "owner task:task_wait" in line and "command fixture" in line, line
+        assert "waiting since " in line and "reason CPU" in line, line
+
+
+def test_the_first_in_line_starts_after_ten_minutes_when_no_heavy_run_at_all_is_live(workdir, monkeypatch, capfd):
+    """Rule 3: light lanes keep the CPU high for hours; the first in line starts after ten minutes with no heavy live."""
+    bench, *_ = make(workdir)
+    cpu = "CPU 98.1% > 90%"
+    monkeypatch.setattr(bench.guardian, "_launch_gate",
+                        lambda *a, **k: guardian.LoadVerdict(block=[cpu], cpu_reason=cpu))
+    monkeypatch.setattr(worker.slots.Held, "call", lambda _held, argv: 0)
+    clock = {"now": 1_700_000_000_000_000_000}
+    monkeypatch.setattr(worker, "_now_ns", lambda: clock["now"])
+    sleeps = {"n": 0}
+
+    def sleep(_seconds):
+        sleeps["n"] += 1
+        clock["now"] += 61_000_000_000                       # one minute and a second per pass
+        if sleeps["n"] > 12:
+            raise AssertionError("the first in line never started after ten minutes with no heavy run live")
+
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+    assert worker.heavy(bench, ["fixture"], True) == 0
+    assert 9 <= sleeps["n"] <= 11, sleeps["n"]
+
+
+def test_the_ten_minute_cpu_rule_keeps_the_memory_rule_hard(workdir, monkeypatch):
+    """Rule 3: a memory block stays hard after ten minutes, whatever the CPU says."""
+    bench, *_ = make(workdir)
+    cpu = "CPU 98.1% > 90%"
+    monkeypatch.setattr(
+        bench.guardian, "_launch_gate",
+        lambda *a, **k: guardian.LoadVerdict(block=[cpu, "free RAM 1 GB < 3 GB"], cpu_reason=cpu))
+    clock = {"now": 1_700_000_000_000_000_000}
+    monkeypatch.setattr(worker, "_now_ns", lambda: clock["now"])
+    sleeps = {"n": 0}
+
+    def sleep(_seconds):
+        sleeps["n"] += 1
+        clock["now"] += 61_000_000_000
+        if sleeps["n"] > 12:
+            raise _StillWaiting()
+
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+    with pytest.raises(_StillWaiting):
+        worker.heavy(bench, ["fixture"], True)
+
+
+def test_the_ten_minute_cpu_rule_does_not_start_beside_a_live_heavy_run(workdir, monkeypatch):
+    """Rule 3: the waiver is only for no heavy run at all; one live heavy run keeps the CPU brake."""
+    bench, *_ = make(workdir)
+    cpu = "CPU 98.1% > 90%"
+    monkeypatch.setattr(bench.guardian, "_launch_gate",
+                        lambda *a, **k: guardian.LoadVerdict(block=[cpu], cpu_reason=cpu))
+    monkeypatch.setenv("ORCA_TASK_ID", "task_other")
+    other = worker.slots.acquire("tsc", directory=bench.heavy_dir, pid=999_999_974)
+    monkeypatch.setenv("ORCA_TASK_ID", "task_me")
+    clock = {"now": 1_700_000_000_000_000_000}
+    monkeypatch.setattr(worker, "_now_ns", lambda: clock["now"])
+    sleeps = {"n": 0}
+
+    def sleep(_seconds):
+        sleeps["n"] += 1
+        clock["now"] += 61_000_000_000
+        if sleeps["n"] > 12:
+            raise _StillWaiting()
+
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+    try:
+        with pytest.raises(_StillWaiting):
+            worker.heavy(bench, ["fixture"], True)
+    finally:
+        os.close(other)

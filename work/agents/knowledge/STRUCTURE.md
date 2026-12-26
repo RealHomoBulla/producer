@@ -32,11 +32,15 @@ Format: one bullet per path, `` `path/` — purpose``. Folders end with `/`. Kee
 - `.claude/skills/work-recall/` — find things in `work/` without reading blind
 - `docs/` — method documents for agents
 - `docs/agents/` — lead lanes and lead roles
+- `docs/playbook/` — what running many assistants taught us, one page a theme
 - `tools/` — Producer toolchain: paths, digest, unanswered, commit review, mailbox, context index, knowledge gate, status, Guardian (load limits, Remote Control opt-in), worker launcher/closer/reaper (`worker.py`), setup, structure check, doc check, Claude hooks, dev server, safe update, blitz queue and cross-check (`blitz.py`); heavy-run gate, clean copies and scratch reaper, lead lanes, load modes
 - `tools/tests/` — pytest for every tool (`python -m pytest -q tools/tests`)
+- `tools/tests/fixtures/` — what the tests read: `guardian_screens/`
+- `tools/tests/fixtures/guardian_screens/` — real terminal screens the busy marker is tested on
 - `tools/heavy_env/` — the loaders that put a Worker tab's heavy commands into the machine-wide line (`tools/heavy.py`)
 - `tools/templates/` — owner-page seed templates per language (setup.py --lang en swaps the Russian seeds for these)
 - `tools/templates/en/` — the English seed pages
+- `tools/templates/order/` — the knowledge index and the sample area that setup.py lays down
 
 ## Working memory
 
@@ -46,7 +50,7 @@ Format: one bullet per path, `` `path/` — purpose``. Folders end with `/`. Kee
 - `work/agents/state/` — HANDOVER, owner's last messages, SELF_CHECK (promises made in chat), tool state files
 - `work/agents/registers/` — TODO, OPEN, REPORTS, far drawer, polishing, blitz READY/ACTIVE files
 - `work/agents/orca/` — how the Producer, Workers and Guardian operate; models and routing
-- `work/agents/knowledge/` — current facts about the product, one page per domain (this page included)
+- `work/agents/knowledge/` — current facts about the product, one page per area (this page included); `INDEX.md` leads to each
 - `work/agents/state/leads/` — one state page per lead lane
 - `work/agents/orca/roles/` — lead pages and practice cards
 - `work/agents/orca/roles/practices/` — one card per practice role

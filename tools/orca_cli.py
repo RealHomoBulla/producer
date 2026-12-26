@@ -100,12 +100,14 @@ def run_json(*args: str, timeout: float = 90) -> dict:
         raise OrcaCliError(f"Orca {' '.join(args[:2])} failed: {exc}") from exc
     if done.returncode:
         raise OrcaCliError(f"Orca {' '.join(args[:2])}: {done.stderr.strip()[:400]}")
+    if not done.stdout.strip():
+        return {"ok": True, "text": ""}
     try:
         payload = json.loads(done.stdout)
-    except json.JSONDecodeError as exc:
-        raise OrcaCliError("Orca CLI returned invalid JSON") from exc
+    except json.JSONDecodeError:
+        return {"ok": True, "text": done.stdout}
     if not isinstance(payload, dict):
-        raise OrcaCliError("Orca CLI returned a non-object response")
+        return {"ok": True, "text": done.stdout}
     if payload.get("ok") is False:
         raise OrcaCliError(f"Orca CLI rejected the request: {payload.get('error')}")
     return payload

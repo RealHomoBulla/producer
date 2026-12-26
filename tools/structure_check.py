@@ -8,9 +8,15 @@ gitignored scratch never counts.
 """
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__" and ("-h" in sys.argv[1:] or "--help" in sys.argv[1:]):
+    print("usage: python3 tools/structure_check.py [-h | --help]")
+    print("Check tracked folders and top-level files against work/agents/knowledge/STRUCTURE.md.")
+    sys.exit(0)
+
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]

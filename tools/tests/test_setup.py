@@ -7,6 +7,7 @@ sections it owns; and the non-interactive path runs on a throwaway directory wit
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -411,6 +412,25 @@ def test_english_mode_replaces_untouched_seeds_and_keeps_edited_ones(workdir):
     assert wizard.localize_owner_pages(workdir, "ru") == []  # Russian is the shipped language
 
 
+def test_english_mode_points_the_handbook_at_the_english_pages(workdir):
+    _seed_tree(workdir)
+    (workdir / "work" / "ЧЕКЛИСТ.md").write_text("# Чеклист\n\n- [ ] моя проверка\n", encoding="utf-8")
+    (workdir / "AGENTS.md").write_text("Read [`work/БРИФ.md`](work/БРИФ.md); an empty brief (`work/БРИФ.md` or `BRIEF.md`); "
+                                       "digest `ДАЙДЖЕСТ.md` (`DIGEST.md`); mine `work/ЧЕКЛИСТ.md` (`CHECKLIST.md`).\n",
+                                       encoding="utf-8")
+    report = workdir / "work" / "agents" / "reports" / "old.md"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("wrote work/БРИФ.md\n", encoding="utf-8")
+    assert wizard.retarget_owner_links(workdir, "ru") == []
+    wizard.localize_owner_pages(workdir, "en")
+    assert wizard.retarget_owner_links(workdir, "en") == ["AGENTS.md: 4 owner-page name(s) now English"]
+    assert (workdir / "AGENTS.md").read_text(encoding="utf-8") == (
+        "Read [`work/BRIEF.md`](work/BRIEF.md); an empty brief (`work/BRIEF.md`); digest `DIGEST.md`; "
+        "mine `work/ЧЕКЛИСТ.md` (`CHECKLIST.md`).\n")
+    assert "БРИФ" in report.read_text(encoding="utf-8")            # history stays as it was written
+    assert wizard.retarget_owner_links(workdir, "en") == []       # safe to run twice
+
+
 @needs_git
 def test_ensure_git_repo_initializes_once(workdir):
     (workdir / "producer.toml").write_text("[project]\nname = \"x\"\n", encoding="utf-8")
@@ -695,11 +715,18 @@ def test_the_review_baseline_skips_the_templates_history_once(workdir):
 
 def test_starter_pages_and_sections_are_created_once(tmp_path):
     (tmp_path / "producer.toml").write_text("[project]\nname = \"x\"\n", encoding="utf-8")
-    assert len(wizard.ensure_starter_pages(tmp_path, "en")) == 4
+    assert len(wizard.ensure_starter_pages(tmp_path, "en")) == 6
     assert (tmp_path / "work/PROMISES.md").is_file()
-    assert len(wizard.ensure_starter_sections(tmp_path / "producer.toml")) == 2
+    assert len(wizard.ensure_starter_sections(tmp_path / "producer.toml")) == 3
+    import tomllib
+    order = tomllib.loads((tmp_path / "producer.toml").read_text(encoding="utf-8"))["order"]
+    import order_check
+    assert {name: order[name] for name in order_check.CAPS} == order_check.CAPS    # one set of numbers, not two
+    assert re.fullmatch(r"20\d\d-\d\d-\d\d", order["form_since"])
     assert wizard.ensure_starter_pages(tmp_path, "en") == []
     assert wizard.ensure_starter_sections(tmp_path / "producer.toml") == []
+    (tmp_path / "work/agents/knowledge/example-area.md").unlink()       # renamed to a real area: it does not come back
+    assert wizard.ensure_starter_pages(tmp_path, "en") == []
 
 
 def test_doctor_names_a_key_file_inside_the_repository(tmp_path):

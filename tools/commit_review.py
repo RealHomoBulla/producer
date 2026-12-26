@@ -96,10 +96,12 @@ FAMILIES = {
     "mimo": "mimo",
     "haiku": "claude-sonnet",
     "gemini": "gemini",
+    "qwen": "qwen",
+    "mistral": "mistral",
 }
 
-# Route models can name families no trailer has used yet. Kept OUT of FAMILIES on purpose: that dict
-# decides which commits enter the review queue, and adding a family there would re-batch old history.
+# Route models can name families no trailer has used yet. A trailer whose family is missing here is not lost:
+# `unreviewed()` queues its commits and `status` names it.
 MODEL_FAMILIES = dict(FAMILIES, kimi="kimi", glm="glm")
 
 # The Producer's own commits follow these subject shapes; its seat is not in the worker launch ledger,
@@ -245,6 +247,8 @@ def launches() -> list[dict]:
             when = datetime.fromisoformat(str(row.get("at", "")).replace("Z", "+00:00"))
         except (ValueError, TypeError):
             continue
+        if when.utcoffset() is None:
+            continue  # A date or local clock time cannot establish an elapsed launch window.
         out.append({"at": when, "route": str(row.get("route") or ""), "handle": str(row.get("handle") or ""),
                     "task": str(row.get("task") or ""), "title": str(row.get("title") or ""),
                     "trailer": str(row.get("trailer") or "").strip()})
@@ -507,6 +511,8 @@ def model_markers(message: str) -> list[str]:
     out: list[str] = []
     for match in _MODEL_MARKER_LINE.finditer(message):
         value = match.group("value").strip().rstrip(".")
+        if "mistral vibe" in value.lower():
+            continue  # the CLI that wrote the commit, not the model
         if value and family_of(value) not in ("human", "other") and value not in out:
             out.append(value)
     return out
@@ -764,9 +770,13 @@ def scope_rows(state: dict, *, attribution: bool = False) -> list[dict]:
 
 
 def unreviewed(state: dict) -> list[dict]:
-    r"""Agent-written PRODUCT commits not yet inside any batch, oldest first."""
+    """Agent-written PRODUCT commits not yet inside any batch, oldest first.
+
+    A trailer that names a family FAMILIES does not know is queued too, and `status` names it: dropping it would let
+    a new model's commits pass the review gate unread. Only the owner's own commits stay out.
+    """
     seen = reviewed_shas(state)
-    rows = [c for c in scope_rows(state) if c["sha"] not in seen and c["family"] not in ("human", "other")]
+    rows = [c for c in scope_rows(state) if c["sha"] not in seen and c["family"] != "human"]
     files = changed_paths([c["sha"] for c in rows])
     prefixes = non_product_prefixes()
     return [c for c in rows if is_product_commit(files.get(c["sha"]), prefixes)]
@@ -1112,6 +1122,10 @@ def command_status(args: argparse.Namespace) -> int:
         if by_family:
             sys.stdout.write("  written by            : "
                              + ", ".join(f"{k} x{v}" for k, v in sorted(by_family.items())) + "\n")
+        unknown = sorted({row["model"] for row in waiting if row["family"] == "other"})
+        if unknown:
+            sys.stdout.write(f"  🔴 unknown trailer    : {', '.join(unknown)}; these commits stay in the queue. Add the "
+                             "name to FAMILIES in tools/commit_review.py\n")
         all_rows = commits()
         trust = attribution_counts(all_rows)
         if trust["contradicted"] or trust["correlation"] or trust["no-trailer"]:
@@ -1316,7 +1330,7 @@ def command_backfill(args: argparse.Namespace) -> int:
     state = load_state()
     seen = reviewed_shas(state)
     rows = [c for c in commits(limit=args.depth)
-            if c["sha"] not in seen and c["family"] not in ("human", "other")]
+            if c["sha"] not in seen and c["family"] != "human"]
     if not rows:
         sys.stdout.write("nothing left to backfill\n")
         return 0

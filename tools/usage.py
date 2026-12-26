@@ -192,21 +192,108 @@ def parse_orca_limits(payload: dict) -> list[dict]:
     result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
     limits = result.get("rateLimits") if isinstance(result, dict) else None
     limits = limits if isinstance(limits, dict) else {}
+    accounts = codex_accounts(result)
     rows: list[dict] = []
     for provider, label in (("claude", "Claude"), ("codex", "Codex")):
         row = limits.get(provider)
         if not isinstance(row, dict):
             rows.append(_row(provider, label, detail="no meter from Orca"))
             continue
-        if row.get("status") not in (None, "ok"):
-            rows.append(_row(provider, label, state="unavailable",
-                             error=str(row.get("error") or row.get("status"))))
+        if provider == "codex" and accounts:
+            rows.extend(_codex_rows(accounts, limits))
             continue
-        windows = _windows(row)
-        state = "ok" if windows else "unavailable"
-        rows.append(_row(provider, label, state=state, windows=windows,
-                         detail="" if windows else "meter reported no window"))
+        rows.append(_meter_row(provider, label, row))
+        if provider == "codex":
+            # A payload that names no accounts: one row, and Orca's own reading is the account it launches on.
+            rows[-1].setdefault("account", None)
+            rows[-1].setdefault("selected", True)
     return rows
+
+
+CODEX_SYSTEM = "system default"
+CODEX_MANAGED = "managed"
+
+
+def codex_accounts(result: dict) -> list[dict]:
+    """The Codex accounts Orca knows, selected first: ``[{'account', 'label', 'kind', 'selected'}]``.
+
+    An account is named by its place (system default, managed 1, managed 2), never by its e-mail address.
+    """
+    block = result.get("codex") if isinstance(result, dict) else None
+    if not isinstance(block, dict):
+        return []
+    managed = [account for account in (block.get("accounts") or [])
+               if isinstance(account, dict) and account.get("id")]
+    system = block.get("systemDefault") if isinstance(block.get("systemDefault"), dict) else None
+    if not managed and not system:
+        return []
+    selected = block.get("activeAccountId")
+    if not selected:
+        by_runtime = block.get("activeAccountIdsByRuntime")
+        selected = (by_runtime or {}).get("host") if isinstance(by_runtime, dict) else None
+    items = []
+    if system:
+        items.append({"account": "system", "kind": "system", "label": CODEX_SYSTEM})
+    for index, account in enumerate(managed):
+        label = CODEX_MANAGED if len(managed) == 1 else f"{CODEX_MANAGED} {index + 1}"
+        items.append({"account": str(account["id"]), "kind": "managed", "label": label})
+    for item in items:
+        item["selected"] = (str(selected) == item["account"]) if selected else item["kind"] == "system"
+    items.sort(key=lambda item: (not item["selected"], item["kind"] != "system", item["account"]))
+    return items
+
+
+def _codex_account_limits(limits: dict) -> dict:
+    """``{account key: that account's rate-limit block}``: the reading Orca just made plus the inactive accounts."""
+    found: dict = {}
+    for entry in limits.get("inactiveCodexAccounts") or []:
+        if not isinstance(entry, dict):
+            continue
+        block = entry.get("rateLimits")
+        if isinstance(block, dict):
+            found.setdefault(str(entry.get("accountId") or "system"), block)
+    active = limits.get("codex")
+    if isinstance(active, dict):
+        metadata = active.get("usageMetadata") if isinstance(active.get("usageMetadata"), dict) else {}
+        reading = metadata.get("readingAccount") if isinstance(metadata.get("readingAccount"), dict) else {}
+        found[str(reading.get("accountId") or "system")] = active   # what Orca last read wins over the older entry
+    return found
+
+
+def _codex_rows(accounts: list[dict], limits: dict) -> list[dict]:
+    """One Codex row per account; an account Orca holds no reading for says so and prints no window."""
+    found: list[dict] = []
+    per_account = _codex_account_limits(limits)
+    for item in accounts:
+        label = f"Codex · {item['label']}"
+        block = per_account.get(item["account"])
+        if isinstance(block, dict):
+            row = _meter_row("codex", label, block)
+        else:
+            row = _row("codex", label, state="unavailable", detail="no reading for this account yet")
+        # the meter rounds, and the model may still answer; only its own refusal ends a pool
+        if any(float(w.get("usedPercent") or 0) >= 95 for w in (row.get("windows") or {}).values()):
+            row["detail"] = (row["detail"] + " · " if row.get("detail") else "") + \
+                "METER ONLY: a meter is not proof; the pool is empty when the model refuses"
+        row["account"] = item["account"]
+        row["account_kind"] = item["kind"]
+        row["selected"] = item["selected"]
+        found.append(row)
+    return found
+
+
+def _meter_row(route: str, label: str, row: dict) -> dict:
+    """One provider row from Orca's rate-limit block: its state, its windows, its reset credits."""
+    if row.get("status") not in (None, "ok"):
+        return _row(route, label, state="unavailable", error=str(row.get("error") or row.get("status")))
+    windows = _windows(row)
+    out = _row(route, label, state="ok" if windows else "unavailable", windows=windows,
+               detail="" if windows else "meter reported no window")
+    credits = row.get("rateLimitResetCredits")
+    if isinstance(credits, dict) and credits.get("availableCount") is not None:
+        out["detail"] = (out["detail"] + " · " if out["detail"] else "") + \
+            f"reset credits {credits.get('availableCount')}"
+    return out
 
 
 def orca_limits(runner=subprocess.run, exe=_UNSET) -> list[dict]:

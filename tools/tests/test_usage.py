@@ -127,6 +127,84 @@ def test_orca_limits_parses_real_payload():
     assert rows[0]["windows"]["5h"]["usedPercent"] == 12
 
 
+# ---------------------------------------------------------------- two Codex accounts
+CODEX_ACCOUNT_ID = "00000000-0000-4000-8000-000000000001"
+
+
+def codex_week(pct: float) -> dict:
+    return {"status": "ok", "weekly": {"usedPercent": pct, "windowMinutes": 10080,
+                                       "resetsAt": 1_797_654_515_000, "resetDescription": "Sat 5:28 AM"}}
+
+
+def two_account_payload(selected: str = "old", old_pct: float = 100, new_pct: float = 40,
+                        new_reading: bool = True, old_reading: bool = True) -> dict:
+    """The Orca payload with BOTH Codex accounts: the selected one under `rateLimits.codex`, the other inactive."""
+    new_selected = selected == "new"
+    codex = {
+        "accounts": [{"id": CODEX_ACCOUNT_ID, "email": "managed@example.test", "managedHomeRuntime": "host",
+                      "providerAccountId": "00000000-0000-4000-8000-000000000002", "createdAt": 1}],
+        "activeAccountId": CODEX_ACCOUNT_ID if new_selected else None,
+        "activeAccountIdsByRuntime": {"host": CODEX_ACCOUNT_ID if new_selected else None, "wsl": {}},
+        "systemDefault": {"hasAuth": True, "authKind": "oauth", "email": "system@example.test"},
+    }
+    selected_row = dict(codex_week(new_pct if new_selected else old_pct))
+    selected_row["usageMetadata"] = {"readingAccount": {"accountId": CODEX_ACCOUNT_ID if new_selected else None,
+                                                        "runtime": "host"}}
+    inactive = []
+    if new_selected:
+        if old_reading:
+            inactive.append({"accountId": None, "rateLimits": codex_week(old_pct)})
+    elif new_reading:
+        inactive.append({"accountId": CODEX_ACCOUNT_ID, "rateLimits": codex_week(new_pct)})
+    rate_limits = {"claude": {"status": "ok", "weekly": {"usedPercent": 80, "resetDescription": "Mon 1:59 PM"}},
+                   "codex": selected_row, "inactiveCodexAccounts": inactive}
+    return {"result": {"codex": codex, "rateLimits": rate_limits}}
+
+
+def codex_rows_of(payload: dict) -> list[dict]:
+    return [row for row in usage.parse_orca_limits(payload) if row["route"] == "codex"]
+
+
+def test_parse_orca_limits_prints_one_codex_row_per_account_without_an_email():
+    rows = codex_rows_of(two_account_payload(selected="old", old_pct=100, new_pct=40))
+    assert [row["label"] for row in rows] == ["Codex · system default", "Codex · managed"]
+    assert [row["account"] for row in rows] == ["system", CODEX_ACCOUNT_ID]
+    assert [row["windows"]["week"]["usedPercent"] for row in rows] == [100, 40]
+    assert "@" not in json.dumps(rows)                     # an address never reaches a log or a report
+
+
+def test_the_selected_account_row_comes_first_and_is_flagged():
+    old_first = codex_rows_of(two_account_payload(selected="old"))
+    assert old_first[0]["selected"] is True and old_first[0]["account"] == "system"
+    assert old_first[1]["selected"] is False
+    new_first = codex_rows_of(two_account_payload(selected="new"))
+    assert new_first[0]["selected"] is True and new_first[0]["account"] == CODEX_ACCOUNT_ID
+    assert new_first[0]["windows"]["week"]["usedPercent"] == 40
+    assert new_first[1]["windows"]["week"]["usedPercent"] == 100   # the old account is read from the inactive list
+
+
+def test_a_codex_account_without_a_reading_says_so():
+    rows = codex_rows_of(two_account_payload(selected="old", new_reading=False))
+    assert [row["account"] for row in rows] == ["system", CODEX_ACCOUNT_ID]
+    assert rows[1]["state"] == "unavailable" and rows[1]["windows"] == {}
+    assert "no reading" in rows[1]["detail"]
+    assert rows[0]["state"] == "ok"
+
+
+def test_the_screen_shows_a_codex_row_per_account_and_never_an_email():
+    rows = usage.parse_orca_limits(two_account_payload(selected="old", old_pct=100, new_pct=40))
+    screen = usage.render(rows)
+    assert "Codex · system default" in screen and "Codex · managed" in screen
+    assert "week 100%" in screen and "week 40%" in screen
+    assert "@" not in screen
+
+
+def test_a_payload_without_accounts_keeps_one_plain_codex_row():
+    rows = codex_rows_of(ORCA_PAYLOAD)
+    assert len(rows) == 1 and rows[0]["label"] == "Codex"
+    assert rows[0]["account"] is None and rows[0]["windows"]["week"]["usedPercent"] == 100
+
+
 # ---------------------------------------------------------------- OpenCode Go probe
 def test_opencode_go_probe_200_is_live():
     http = http_for(lambda method, url, headers, body: (200, '{"ok":true}'))

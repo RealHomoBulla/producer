@@ -24,7 +24,6 @@ import scratch_allocator as scratch
 import tmp_sweep
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from _gitenv import clean_git_env
 
 
@@ -354,14 +353,14 @@ def test_failed_fresh_copy_clears_its_allocation_and_keeps_preexisting_path(layo
 def test_failed_fresh_worktree_releases_its_registration(layout, monkeypatch):
     monkeypatch.setattr(clean_copy, "_allocator", lambda *_: layout)
     dest = layout.managed / "failed-worktree"
-    original = clean_copy._git
+    original = clean_copy._linked_git
 
-    def fail(base, *args, **kwargs):
-        if args[:2] == ("reset", "--hard"):
+    def fail(tree, operation, *args, **kwargs):
+        if operation == "populate":
             raise clean_copy.Refused("fixture checkout failure")
-        return original(base, *args, **kwargs)
+        return original(tree, operation, *args, **kwargs)
 
-    monkeypatch.setattr(clean_copy, "_git", fail)
+    monkeypatch.setattr(clean_copy, "_linked_git", fail)
     with pytest.raises(clean_copy.Refused, match="fixture checkout failure"):
         clean_copy.allocate_worktree(str(dest), main=str(layout.project))
     assert not dest.exists()
@@ -403,7 +402,10 @@ def test_legacy_birth_record_is_adopted_without_marker(layout, release_fixture, 
                                                   "ORCA_TASK_ID": "task_fixture"}, born=True)
     view = disk_guard.OrcaView(tasks={"task_fixture": "completed"}, handles=set())
     monkeypatch.setattr(disk_guard, "read_orca_view", lambda *_: view)
-    result = disk_guard.owner_pass(layout.suite, layout.project, runtime, disk_guard.DiskConfig(),
+    # an applying owner pass prunes <backup_root>/<YYYY-MM-DD> older than 14 days
+    # (disk_guard.prune_backups).  The default root is the host's own backup folder: keep it.
+    cfg = disk_guard.DiskConfig(backup_root=str(layout.suite / "backups"))
+    result = disk_guard.owner_pass(layout.suite, layout.project, runtime, cfg,
                                    apply=True, force_scope=layout)
     assert result["rows"][0]["removed"], result
     assert not legacy.exists()
@@ -509,7 +511,10 @@ def test_normal_copy_and_worktree_entry_points(layout, monkeypatch):
 
 
 @pytest.mark.parametrize(("rule", "old", "new", "expected"), [
-    ("owner", 'if record.get("pid") and record["pid"] != release_pid and owner_alive(record["pid"], str(record.get("started") or "")):', "if False:", "owner pid"),
+    ("owner", 'if record.get("pid") and record["pid"] != release_pid and owner_alive(\n'
+              '            record["pid"], str(record.get("started") or ""),\n'
+              '            record["time"] if type(record.get("time")) in (int, float) else 0.0):',
+     "if False:", "owner pid"),
     ("settled", 'if not record.get("task") or record["task"] not in settled:', "if False:", "settlement"),
     ("open", "if busy_paths([path], proc, strict=True, ignore_argv=ignore_argv):", "if False:", "open file"),
     ("unmarked", "def owner(path: Path) -> dict:",
@@ -712,7 +717,7 @@ def test_process_references_to_copy_hold(layout, reference):
     (process / "cmdline").write_bytes(b"python\0--source=relative-target/AGENTS.md\0" if reference == "relative"
                                       else b"python\0")
     env_path = str(path) if reference == "environment" else path.name
-    (process / "environ").write_bytes(os.fsencode(f"HR_TASK_COPY={env_path}\0") if reference != "relative" else b"")
+    (process / "environ").write_bytes(os.fsencode(f"PRODUCER_TASK_COPY={env_path}\0") if reference != "relative" else b"")
     assert disk_guard.busy_paths([path], str(proc), strict=True) == {str(path): 123}
 
 
@@ -937,17 +942,17 @@ def test_new_worktree_configures_sparse_checkout_before_populating(layout, monke
     git(layout.project, "commit", "-qm", "report fixture")
     monkeypatch.delenv("FULL_CHECKOUT", raising=False)
     monkeypatch.setattr(clean_copy, "_allocator", lambda _: layout)
-    populate = clean_copy._git
+    populate = clean_copy._linked_git
     seen = []
 
-    def inspect(path, *args, **kwargs):
-        result = populate(path, *args, **kwargs)
-        if args[:2] == ("reset", "--hard"):
-            seen.append(git(path, "config", "--bool", "core.sparseCheckout"))
-            assert not (Path(path) / old_report.relative_to(layout.project)).exists()
+    def inspect(tree, operation, *args, **kwargs):
+        result = populate(tree, operation, *args, **kwargs)
+        if operation == "populate":
+            seen.append(git(tree.path, "config", "--bool", "core.sparseCheckout"))
+            assert not (tree.path / old_report.relative_to(layout.project)).exists()
         return result
 
-    monkeypatch.setattr(clean_copy, "_git", inspect)
+    monkeypatch.setattr(clean_copy, "_linked_git", inspect)
     clean_copy.allocate_worktree(str(layout.managed / "sparse-first"), main=str(layout.project))
     assert seen == ["true"]
 
@@ -1116,19 +1121,18 @@ project, suite, point = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 allocator = scratch_allocator.Allocator(project, suite, (project.parent / "system-tmp",), 2**30)
 clean_copy._allocator = lambda main: allocator
 die = lambda: signal.raise_signal(signal.SIGKILL)
-real = clean_copy._git
-def git(main, *args, **kwargs):
-    if args[:2] == ("reset", "--hard"):
-        if point == "as-reset-starts":
+real = clean_copy._linked_git
+def git(tree, operation, *args, **kwargs):
+    if operation == "populate":
+        if point == "as-population-starts":
             die()
         try:  # a required filter that fails ends Git after the earlier files, before it writes the index
-            real(main, "-c", "filter.stop.smudge=false", "-c", "filter.stop.required=true", *args, **kwargs)
+            real(tree, operation, "-c", "filter.stop.smudge=false", "-c", "filter.stop.required=true", *args, **kwargs)
         except clean_copy.Refused:
-            index = Path(real(main, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
-            index.with_name("index.lock").touch()  # what a killed Git leaves behind
+            (tree.admin / "index.lock").touch()  # what a killed Git leaves behind
             die()
-    return real(main, *args, **kwargs)
-clean_copy._git = git
+    return real(tree, operation, *args, **kwargs)
+clean_copy._linked_git = git
 if point == "before-sparse":
     clean_copy.slim_worktree = lambda *a, **k: die()
 clean_copy.allocate_worktree("killed", main=project)
@@ -1170,7 +1174,7 @@ def killed_worktree(layout, release_fixture, monkeypatch):
     return kill
 
 
-@pytest.mark.parametrize("point", ["before-sparse", "as-reset-starts", "mid-checkout"])
+@pytest.mark.parametrize("point", ["before-sparse", "as-population-starts", "mid-checkout"])
 def test_worktree_killed_at_checkout_can_be_released(layout, killed_worktree, tmp_path, point):
     path = killed_worktree(point)
     if point == "mid-checkout":
@@ -1191,7 +1195,7 @@ def test_worktree_killed_at_checkout_can_be_released(layout, killed_worktree, tm
 
 
 def test_worktree_killed_at_checkout_keeps_a_file_changed_during_backup(layout, killed_worktree, monkeypatch):
-    path = killed_worktree("as-reset-starts")
+    path = killed_worktree("as-population-starts")
     (path / "notes").write_text("before")
     write = disk_guard._write_backup
 
@@ -2344,6 +2348,130 @@ def test_app_argv_outside_flatpak_scope_still_holds(tmp_path, monkeypatch):
     assert disk_guard.busy_paths([tree], str(proc), strict=True) == {str(tree): 321}
 
 
+def _gamescope_fixture(tmp_path, monkeypatch, *, argv0="gamescope", scope=None, comm=b"gamescope-wl\n", exe=None):
+    """Same-user Steam process with denied fd, cwd and (unless specified) exe."""
+    uid = os.geteuid()
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    proc = tmp_path / "proc"
+    process = proc / "654"
+    (process / "fd").mkdir(parents=True)
+    (process / "cmdline").write_bytes(os.fsencode(argv0) + b"\0-f\0--\0./start.sh\0")
+    if comm is not None:
+        (process / "comm").write_bytes(comm)
+    scope = scope or f"0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-steam-app1000001-2000.scope"
+    (process / "cgroup").write_text(scope + "\n")
+    readlink = os.readlink
+    iterdir = Path.iterdir
+
+    def link(target, *args, **kwargs):
+        if target == process / "exe" and exe is not None:
+            return exe
+        if target in (process / "cwd", process / "exe"):
+            raise PermissionError(errno.EACCES, "fixture denial")
+        return readlink(target, *args, **kwargs)
+
+    def denied(target):
+        if target in (process / "fd", proc / "655" / "fd"):
+            raise PermissionError(errno.EACCES, "fixture denial")
+        return iterdir(target)
+
+    monkeypatch.setattr(os, "readlink", link)
+    monkeypatch.setattr(Path, "iterdir", denied)
+    return tree, proc
+
+
+def test_steam_gamescope_does_not_hold_a_tree(tmp_path, monkeypatch):
+    tree, proc = _gamescope_fixture(tmp_path, monkeypatch)
+    assert disk_guard.busy_paths([tree], str(proc), strict=True) == {}
+
+
+def test_gamescope_outside_steam_scope_still_holds(tmp_path, monkeypatch):
+    tree, proc = _gamescope_fixture(tmp_path, monkeypatch, scope="0::/unverified.scope")
+    assert disk_guard.busy_paths([tree], str(proc), strict=True) == {str(tree): 654}
+
+
+def test_other_argv_in_steam_scope_still_holds(tmp_path, monkeypatch):
+    tree, proc = _gamescope_fixture(tmp_path, monkeypatch, argv0="/usr/bin/python3")
+    assert disk_guard.busy_paths([tree], str(proc), strict=True) == {str(tree): 654}
+
+
+def test_gamescope_identity_at_removal_hold(tmp_path, monkeypatch):
+    allocator = scratch.Allocator(tmp_path / "main", tmp_path / "suite", ())
+    allocator.managed.mkdir(parents=True)
+    tree, proc = _gamescope_fixture(allocator.managed, monkeypatch, comm=b"python3\n")
+    monkeypatch.setattr(scratch, "mounted_below", lambda path: False)
+    record = dict(disk_guard.copy_identity(tree), task="fixture")
+
+    def hold():
+        return scratch.removal_hold(allocator, tree, {"fixture"}, proc=str(proc), legacy=record)
+
+    assert "unverifiable process" in hold()
+    (proc / "654" / "comm").write_bytes(b"gamescope-wl\n")
+    assert hold() == ""
+    assert tree.is_dir()
+
+
+@pytest.mark.parametrize("comm", [None, b"", b"gamescope-helper\n", b"gamescope-wl-extra\n", b"gamescope\nother\n"])
+def test_gamescope_ambiguous_comm_holds(tmp_path, monkeypatch, comm):
+    tree, proc = _gamescope_fixture(tmp_path, monkeypatch, comm=comm)
+    assert disk_guard.busy_paths([tree], str(proc), strict=True) == {str(tree): 654}
+
+
+def test_gamescope_conflicting_executable_holds(tmp_path, monkeypatch):
+    tree, proc = _gamescope_fixture(tmp_path, monkeypatch, exe="/tmp/gamescope")
+    assert disk_guard.busy_paths([tree], str(proc), strict=True) == {str(tree): 654}
+
+
+def test_gamescope_absolute_executable_and_plain_comm(tmp_path, monkeypatch):
+    tree, proc = _gamescope_fixture(tmp_path, monkeypatch, argv0="/usr/bin/gamescope",
+                                   comm=b"gamescope\n", exe="/usr/bin/gamescope")
+    assert disk_guard.busy_paths([tree], str(proc), strict=True) == {}
+
+
+@pytest.mark.parametrize("argv0", ["game", "gamescope-wl", "/tmp/gamescope", "sh\0gamescope", "\0gamescope"])
+def test_gamescope_requires_exact_first_argument(tmp_path, monkeypatch, argv0):
+    tree, proc = _gamescope_fixture(tmp_path, monkeypatch, argv0=argv0)
+    assert disk_guard.busy_paths([tree], str(proc), strict=True) == {str(tree): 654}
+
+
+@pytest.mark.parametrize("tail", [
+    "app.slice/app-foo.scope", "app.slice/app-steam-app1.scope", "app.slice/app-steam-app1-x.scope",
+    "app.slice/app-steam-app1-2.scope/sub", "nested/app.slice/app-steam-app1-2.scope",
+    "app.slice/app-steam-app1-2.scope\n0::/other.scope",
+])
+def test_gamescope_requires_exact_steam_scope(tmp_path, monkeypatch, tail):
+    uid = os.geteuid()
+    scope = f"0::/user.slice/user-{uid}.slice/user@{uid}.service/{tail}"
+    tree, proc = _gamescope_fixture(tmp_path, monkeypatch, scope=scope)
+    assert disk_guard.busy_paths([tree], str(proc), strict=True) == {str(tree): 654}
+
+
+@pytest.mark.parametrize("wrong_slice,wrong_service", [(True, False), (False, True), (True, True)])
+def test_gamescope_requires_own_user_slice_and_service(tmp_path, monkeypatch, wrong_slice, wrong_service):
+    uid = os.geteuid()
+    scope = (f"0::/user.slice/user-{uid + wrong_slice}.slice/user@{uid + wrong_service}.service"
+             "/app.slice/app-steam-app1-2.scope")
+    tree, proc = _gamescope_fixture(tmp_path, monkeypatch, scope=scope)
+    assert disk_guard.busy_paths([tree], str(proc), strict=True) == {str(tree): 654}
+
+
+def test_gamescope_does_not_hide_a_tree_argument(tmp_path, monkeypatch):
+    tree, proc = _gamescope_fixture(tmp_path, monkeypatch)
+    (proc / "654" / "cmdline").write_bytes(b"gamescope\0--\0" + os.fsencode(tree / "start.sh") + b"\0")
+    assert disk_guard.busy_paths([tree], str(proc), strict=True) == {str(tree): 654}
+
+
+def test_gamescope_does_not_exempt_the_game(tmp_path, monkeypatch):
+    tree, proc = _gamescope_fixture(tmp_path, monkeypatch)
+    child = proc / "655"
+    (child / "fd").mkdir(parents=True)
+    (child / "cgroup").write_bytes((proc / "654" / "cgroup").read_bytes())
+    (child / "cmdline").write_bytes(b"./start.sh\0")
+    (child / "comm").write_bytes(b"start.sh\n")
+    assert disk_guard.busy_paths([tree], str(proc), strict=True) == {str(tree): 655}
+
+
 def test_subreaper_owner_is_not_alive(monkeypatch, tmp_path):
     assert scratch.owner_alive(1) is False
     comm = {4242: "systemd\n", 4343: "python3\n"}
@@ -2359,3 +2487,115 @@ def test_subreaper_owner_is_not_alive(monkeypatch, tmp_path):
     monkeypatch.setattr(scratch.safe_kill, "kill", lambda pid, sig: None)
     assert scratch.owner_alive(4242) is False
     assert scratch.owner_alive(4343) is True
+
+
+def test_a_legacy_marker_with_a_reused_pid_is_not_alive(monkeypatch):
+    """records written before the allocator kept a start tick still named a pid alone. A process born
+    after the record cannot be the one that made the copy, so a reused pid no longer holds it forever; with no
+    time on record there is nothing to compare, and the old rule stands."""
+    monkeypatch.setattr(scratch, "_reaper", lambda pid: False)
+    monkeypatch.setattr(scratch.safe_kill, "kill", lambda pid, sig: None)
+    monkeypatch.setattr(scratch, "_born", lambda pid: 10_000.0)
+    assert scratch.owner_alive(4343, "", 3_600.0) is False  # born long after the copy was recorded
+    assert scratch.owner_alive(4343, "", 0.0) is True  # no time to compare: the old rule
+    assert scratch.owner_alive(4343, "", 11_000.0) is True  # born before the record: the owner itself
+
+
+# ---- the floor's value, its source, its teeth, its unit
+
+FLOOR_GB = 10**9  # free_floor and the refusal text speak GB (10**9), not GiB
+
+
+def floor_project(tmp_path, text):
+    project = tmp_path / "floor-project"
+    project.mkdir()
+    (project / "producer.toml").write_text(text, encoding="utf-8")
+    return project
+
+
+def test_free_floor_reads_the_guardians_key(tmp_path):
+    """M-1: ``free_floor`` is the Guardian's ``disk_stop_launch_below_gb``, and the value is pinned."""
+    project = floor_project(tmp_path, "[guardian]\ndisk_stop_launch_below_gb = 150\n")
+    assert scratch.free_floor(project) == 150 * FLOOR_GB
+    assert guardian.load_config(project, strict=True).disk.stop_launch_below_gb == 150
+    # The number a copy must leave is 120 GB, not whatever the constant has drifted to.
+    assert scratch.FREE_FLOOR == 120 * FLOOR_GB
+    # The same project through the mutation: a floor that ignores its key returns the constant instead.
+    mutant = variant("        if gb and gb > 0:\n            return int(gb * 10**9)",
+                     "        if gb and gb > 0:\n            return FREE_FLOOR")
+    assert mutant.free_floor(project) == 120 * FLOOR_GB  # red: the key says 150
+
+
+def test_a_broken_producer_toml_raises_and_is_not_a_quiet_forty(tmp_path):
+    """M-1: ``strict=True`` - a file that does not parse yields FREE_FLOOR, never DiskConfig's 40 GB."""
+    project = floor_project(tmp_path, "this is not [ toml\n")
+    with pytest.raises(guardian.ConfigError):
+        guardian.load_config(project, strict=True)
+    assert disk_guard.DiskConfig().stop_launch_below_gb == 40.0  # what a quiet default would have been
+    assert scratch.free_floor(project) == 120 * FLOOR_GB
+    mutant = variant("gb = load_config(project, strict=True).disk.stop_launch_below_gb",
+                     "gb = load_config(project).disk.stop_launch_below_gb")
+    assert mutant.free_floor(project) == 40 * FLOOR_GB  # red: the quiet 40 must not come out of a broken file
+
+
+def test_free_floor_without_a_key_keeps_the_shared_default(tmp_path):
+    """M-1: a file that parses but names no key yields DiskConfig's own 40 GB - the Guardian's number too, so the
+    two still agree; it is the file that does not parse (test above) that must never hand out a quiet 40."""
+    project = floor_project(tmp_path, "[guardian]\ninterval_seconds = 30\n")
+    assert guardian.load_config(project, strict=True).disk.stop_launch_below_gb == 40.0
+    assert scratch.free_floor(project) == 40 * FLOOR_GB
+
+
+def test_free_floor_of_a_project_without_producer_toml_is_the_constant(tmp_path):
+    """M-1: no file (a fixture, a copy of a copy) - the constant, which is also what the tests patch."""
+    project = tmp_path / "no-toml"
+    project.mkdir()
+    assert scratch.free_floor(project) == 120 * FLOOR_GB
+
+
+def test_a_copy_below_the_floor_is_refused_and_above_it_admitted(layout, monkeypatch):
+    """H-1: the floor has teeth - 5 GB more free is the difference between refused and admitted."""
+    monkeypatch.setattr(disk_guard, "owner_pass", lambda *_args, **_kwargs: {"rows": []})
+    allocator = scratch.Allocator(layout.project, layout.suite, layout.temp_roots, 300 * FLOOR_GB)
+    floor = scratch.free_floor(layout.project)
+    assert floor == 120 * FLOOR_GB  # the fixture has no producer.toml
+    size = 7 * FLOOR_GB
+    monkeypatch.setattr(scratch, "free_bytes", lambda _: 125 * FLOOR_GB)
+    with pytest.raises(scratch.Refused, match="would leave less than 120 GB free"):
+        with allocator.reserve(allocator.managed / "below", size, floor=floor):
+            pytest.fail("admitted a copy that would leave 118 GB free")
+    assert not (allocator.managed / "below").exists()
+    monkeypatch.setattr(scratch, "free_bytes", lambda _: 130 * FLOOR_GB)
+    with allocator.reserve(allocator.managed / "above", size, floor=floor):
+        (allocator.managed / "above").mkdir(parents=True)
+    assert (allocator.managed / "above").is_dir()
+
+
+def test_a_floor_of_zero_admits_what_the_floor_refuses(layout, monkeypatch):
+    """H-1's mutant: ``FREE_FLOOR = 0`` - no floor at all - must not pass the two tests above."""
+    monkeypatch.setattr(disk_guard, "owner_pass", lambda *_args, **_kwargs: {"rows": []})
+    free = 1 * FLOOR_GB
+    mutant = variant("FREE_FLOOR = 120 * 10**9", "FREE_FLOOR = 0")
+    mutant.free_bytes = lambda _: free
+    assert mutant.free_floor(layout.project) == 0  # red: nothing is left for the volume
+    allocator = mutant.Allocator(layout.project, layout.suite, layout.temp_roots, 300 * FLOOR_GB)
+    with allocator.reserve(allocator.managed / "floorless", 4096, floor=mutant.free_floor(layout.project)):
+        pass  # red: the unbroken floor refuses this; the mutant takes the volume to 1 GB free
+
+
+def test_a_flipped_floor_comparison_admits_below_the_floor(layout, monkeypatch):
+    """H-1's mutant: ``free >= held + size + floor`` flipped - it must not pass the refusal test."""
+    monkeypatch.setattr(disk_guard, "owner_pass", lambda *_args, **_kwargs: {"rows": []})
+    mutant = variant("if not over and free >= held + size + floor:", "if not over and free <= held + size + floor:")
+    mutant.free_bytes = lambda _: 125 * FLOOR_GB
+    allocator = mutant.Allocator(layout.project, layout.suite, layout.temp_roots, 300 * FLOOR_GB)
+    with allocator.reserve(allocator.managed / "flipped", 7 * FLOOR_GB, floor=120 * FLOOR_GB):
+        pass  # red: 125 GB free, 127 GB needed, and the mutant admits
+
+
+def test_free_bytes_is_what_a_copy_may_write(monkeypatch):
+    """M-3: ``free_bytes`` reads ``f_bavail`` (available), so the reserved blocks are already off the figure."""
+    fake = types.SimpleNamespace(f_bfree=300, f_bavail=198, f_frsize=4096)
+    monkeypatch.setattr(scratch.os, "statvfs", lambda _path: fake)
+    assert scratch.free_bytes(Path("/")) == 198 * 4096
+    assert scratch.free_bytes(Path("/")) != 300 * 4096

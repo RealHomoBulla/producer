@@ -293,6 +293,54 @@ def test_routes_command_lists_routes_and_probe_status(workdir, monkeypatch, caps
     assert "not probed" in capsys.readouterr().out
 
 
+def test_a_disabled_route_is_never_probed(workdir, monkeypatch, capsys):
+    """a disabled route is never probed.
+
+    Two disabled Vibe fallbacks kept a `probe =` line that sourced the spent vibe-2 env. The probe is a real model
+    call on whatever account it names, so a route the Guardian may not launch must not spend it — this asserts the
+    choke point (`Guardian.probe`) refuses, and that the CLI still reports such a route as `skipped`, not `alive`.
+    """
+    off = Route("off", "cmd-off", probe="probe-off", enabled=False)
+    on = Route("on", "cmd-on", probe="probe-on")
+    config = make_config()
+    config.routes = [on, off]
+    probes = Probes()
+    g, _fake, _clock = harness(workdir, config, probe_runner=probes)
+
+    assert g.probe(off, 100.0) is None, "a disabled route reports no liveness"
+    assert "probe-off" not in probes.calls, "a disabled route's probe command must never run"
+    assert g.probe(on, 100.0) is True, "the enabled sibling still probes"
+    assert probes.calls == ["probe-on"]
+
+    # the CLI path: `routes` lists both, probes only the enabled one.
+    (workdir / "producer.toml").write_text(
+        """[project]
+name = "x"
+
+[guardian]
+interval_seconds = 60
+
+[[producer_routes]]
+name = "on"
+command = "cmd-on"
+probe = "probe-on"
+
+[[producer_routes]]
+name = "off"
+command = "cmd-off"
+probe = "probe-off"
+enabled = false
+""", encoding="utf-8")
+    monkeypatch.setattr(guardian.paths, "PROJECT", workdir)
+    monkeypatch.setenv("GUARDIAN_RUNTIME", str(workdir / "rt"))
+    monkeypatch.setattr(guardian, "default_probe_runner", probes)
+    probes.calls.clear()
+    assert guardian.main(["routes"]) == 0
+    out = capsys.readouterr().out
+    assert probes.calls == ["probe-on"], probes.calls
+    assert "skipped" in out
+
+
 def test_config_problems_are_reported_not_silently_defaulted(workdir):
     (workdir / "producer.toml").write_text(
         '[guardian]\ninterval_seconds = -5\nseat_max_hours = "soon"\n'

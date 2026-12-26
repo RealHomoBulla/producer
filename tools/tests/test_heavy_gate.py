@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""python3 tests/heavy_gate_test.py
 
-Real processes against a throw-away slot folder (HR_HEAVY_DIR); fake vitest / tsc / chrome stand-ins that only sleep.
+Real processes against a throw-away slot folder (PRODUCER_HEAVY_DIR); fake vitest / tsc / chrome stand-ins that only sleep.
 The machine's own slots are never touched. The Node cases SKIP by name when node is not installed."""
 import json
 import os
@@ -48,8 +48,8 @@ class Base(unittest.TestCase):
         # a clean environment: no gate and no held slot inherited from the tab that runs this test
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("NODE_OPTIONS", "PYTHONPATH", heavy.HELD_ENV, heavy.OFF_ENV, heavy.DIR_ENV,
-                                 "HR_HEAVY_PRIORITY", "ORCA_TERMINAL_HANDLE")}
-        self.env.update(HR_HEAVY_DIR=str(self.slots), HEAVY_LOG=str(self.log))
+                                 "PRODUCER_HEAVY_PRIORITY", "ORCA_TERMINAL_HANDLE", "ORCA_TASK_ID")}
+        self.env.update(PRODUCER_HEAVY_DIR=str(self.slots), HEAVY_LOG=str(self.log))
         self.gated = dict(self.env, PYTHONPATH=str(ENVDIR), NODE_OPTIONS=f'--require "{ENVDIR / "heavy_gate.cjs"}"')
 
     def write(self, rel, text, mode=0o644):
@@ -119,9 +119,10 @@ class Base(unittest.TestCase):
         self.until(look, f"a child of {pid} running {word}", seconds)
         return found[0]
 
+    # each stand-in run is its own owner, so the owner rule never merges two runs of a test
     def run_slot(self, tag, seconds):
         return self.start([sys.executable, str(TOOLS / "heavy.py"), "run", "--", sys.executable,
-                           str(self.tmp / "work.py"), tag, str(seconds)])
+                           str(self.tmp / "work.py"), tag, str(seconds)], ORCA_TASK_ID=f"task_{tag}")
 
     def events(self):
         return [line.split() for line in self.log.read_text().splitlines()]
@@ -217,6 +218,109 @@ class SlotTest(Base):
         self.assertEqual(heavy.holders(str(self.slots)), [])
 
 
+class OwnerSlotTest(Base):
+    """One owner holds at most one slot; its second run keeps its place, others pass it."""
+
+    def test_one_owner_holds_one_slot_and_its_second_run_waits_while_another_owner_passes(self):
+        holder = self.start([sys.executable, str(TOOLS / "heavy.py"), "run", "--", sys.executable,
+                             str(self.tmp / "work.py"), "a", "60"], ORCA_TASK_ID="task_a")
+        self.until(lambda: self.started("a"), "the owner's first run")
+        second = self.start([sys.executable, str(TOOLS / "heavy.py"), "run", "--", sys.executable,
+                             str(self.tmp / "work.py"), "a2", "0.2"], ORCA_TASK_ID="task_a")
+        self.until(lambda: self.queued() == 1, "the second run of the same owner in line")
+        self.assertFalse(self.started("a2"), "the same owner took a second slot")
+        other = self.run_slot("b", 0.8)
+        self.until(lambda: self.started("b"), "another owner to pass the waiting run")
+        self.assertFalse(self.started("a2"), "the same owner's second run must still wait")
+        self.assertEqual(heavy.line_entries(str(self.slots))[0]["owner"], "task:task_a")
+        self.free_one(holder)
+        self.assertEqual(second.wait(timeout=15), 0)
+        self.until(lambda: self.started("a2"), "the second run to keep its place after its owner's slot ended")
+        other.wait(timeout=15)
+
+    def owned(self, name, seconds, owner):
+        return self.start([sys.executable, str(TOOLS / "heavy.py"), "run", "--", sys.executable,
+                           str(self.tmp / "work.py"), name, str(seconds)], ORCA_TASK_ID=owner)
+
+    def test_a_wide_owner_holds_as_many_slots_as_the_file_gives_it_and_no_more(self):
+        self.slots.mkdir(parents=True, exist_ok=True)
+        (self.slots / heavy.PRIORITY_FILE).write_text(json.dumps({"wide": {"task_gate": 2}}), encoding="utf-8")
+        (self.slots / "slots").write_text("3\n", encoding="utf-8")
+        first = self.owned("g1", 60, "task_gate")
+        self.until(lambda: self.started("g1"), "the first part of the gate")
+        self.owned("g2", 60, "task_gate")
+        self.until(lambda: self.started("g2"), "the second part beside it")
+        third = self.owned("g3", 0.2, "task_gate")
+        self.until(lambda: self.queued() == 1, "the third part in line")
+        other = self.owned("b", 0.8, "task_b")
+        self.until(lambda: self.started("b"), "another owner to pass the third part")
+        self.assertFalse(self.started("g3"), "a third slot for an owner of two")
+        other.wait(timeout=15)
+        self.free_one(first)
+        self.assertEqual(third.wait(timeout=15), 0)
+
+    def test_a_broken_wide_entry_leaves_the_rule_of_one(self):
+        self.slots.mkdir(parents=True, exist_ok=True)
+        for text in ('{"wide": {"task_a": "many"}}', '{"wide": ["task_a"]}', '{"wide": {"": 5}}', "not json"):
+            (self.slots / heavy.PRIORITY_FILE).write_text(text, encoding="utf-8")
+            self.assertEqual(heavy.owner_limit("task:task_a", str(self.slots)), 1, text)
+
+    def test_a_run_of_the_same_owner_started_inside_a_slot_goes_on_under_its_parent(self):
+        inner = [sys.executable, str(TOOLS / "heavy.py"), "run", "--", sys.executable, str(self.tmp / "work.py"),
+                 "inner", "0"]
+        outer = self.start([sys.executable, str(TOOLS / "heavy.py"), "run", "--", sys.executable, "-c",
+                            "import os,subprocess,sys\n"
+                            "env=dict(os.environ); env.pop('PRODUCER_HEAVY_HELD', None)\n"
+                            f"sys.exit(subprocess.call({inner!r}, env=env))\n"], ORCA_TASK_ID="task_same")
+        self.assertEqual(outer.wait(timeout=15), 0, "the same owner's inner run deadlocked")
+        self.assertTrue(self.started("inner"))
+        self.assertEqual(len(heavy.holders(str(self.slots))), 0)
+
+class ClassifyTest(Base):
+    def test_node_rules(self):
+        for i in range(6):
+            self.write(f"src/today/t{i}.test.ts", "")
+        self.write("src/one/a.test.ts", "")
+        v = "/x/node_modules/.bin/vitest"
+        heavy_ = [["run"], [], ["run", "src/today"], ["run", "today"], ["run", "--reporter", "dot"],
+                  ["related", "src/a.ts"], ["run", "--changed"], ["run", "no-such-filter"],
+                  ["run"] + [f"src/today/t{i}.test.ts" for i in range(4)]]
+        light = [["--version"], ["watch"], ["run", "src/one"], ["run", "src/today/t0.test.ts", "src/today/t1.test.ts:12"],
+                 ["run", "--reporter", "dot", "src/one/a.test.ts"], ["list"]]
+        for args in heavy_:
+            self.assertTrue(heavy.classify_node(v, args, str(self.tmp)), args)
+        for args in light:
+            self.assertEqual(heavy.classify_node(v, args, str(self.tmp)), "", args)
+        self.assertTrue(heavy.classify_node("/x/node_modules/typescript/bin/tsc", ["--noEmit"], "."))
+        self.assertEqual(heavy.classify_node("/x/node_modules/.bin/tsc", ["--version"], "."), "")
+        self.assertTrue(heavy.classify_node("/x/node_modules/vite/bin/vite.js", ["build", "--outDir", "o"], "."))
+        for args in ([], ["preview"], ["--port", "1"], ["build", "--watch"]):
+            self.assertEqual(heavy.classify_node("/x/node_modules/.bin/vite", args, "."), "", args)
+        self.assertTrue(heavy.classify_node("/x/node_modules/playwright/cli.js", ["test"], "."))
+        self.assertEqual(heavy.classify_node("/x/node_modules/npm/bin/npx-cli.js", ["vitest"], "."), "")
+
+    def test_python_rules(self):
+        for i in range(5):
+            self.write(f"tools/tests/test_{i}.py", "")
+        self.write("tests/run_all.py", "")
+        cwd = str(self.tmp)
+        for argv in (["py", "tests/run_all.py"], ["py", "tests/run_all.py", "--help"], ["py", "-B", "-m", "pytest", "tools/tests", "-q"],
+                     ["py", "-m", "pytest"], ["py", "/usr/bin/pytest", "-k", "x"], ["py", "-m", "unittest", "discover"]):
+            self.assertTrue(heavy.classify_python(argv, cwd), argv)
+        for argv in (["py", "tests/run_all.py", "--list"], ["py", "-m", "pytest", "tools/tests/test_0.py::x", "-q"],
+                     ["py", "-m", "pytest", "--collect-only", "tools/tests"], ["py", "tools/worker.py", "load"],
+                     ["py", "-c", "pytest"], ["py", "-m", "unittest", "tests.one"]):
+            self.assertEqual(heavy.classify_python(argv, cwd), "", argv)
+
+    def test_headless_browser_rules(self):
+        self.assertTrue(heavy.headless_browser(["/c/chrome-linux64/chrome", "--headless=new", "x"]))
+        self.assertTrue(heavy.headless_browser(["/c/chrome-headless-shell"]))
+        self.assertTrue(heavy.headless_browser(["flatpak", "run", "com.google.Chrome", "--headless"]))
+        self.assertEqual(heavy.headless_browser(["/usr/bin/firefox"]), "", "a person's window is not gated")
+        self.assertEqual(heavy.headless_browser(["/bin/sh", "-c", "chrome --headless"]), "", "never a shell string")
+        self.assertEqual(heavy.headless_browser(["chrome", "--headless", "--version"]), "")
+
+
 class KeeperTest(Base):
 
     def owner(self, seconds=60, child=False):
@@ -270,7 +374,7 @@ class KeeperTest(Base):
 
     def test_the_keeper_finds_what_runs_in_the_slot_after_its_parent_chain_broke(self):
         code = ("import os,subprocess,sys,time\n"
-                "os.environ['HR_HEAVY_HELD'] = str(os.getpid())\n"      # what the Node gate does
+                "os.environ['PRODUCER_HEAVY_HELD'] = str(os.getpid())\n"      # what the Node gate does
                 "inner = \"import subprocess; print(subprocess.Popen(['sleep','60'], stdout=subprocess.DEVNULL).pid)\"\n"
                 "subprocess.run([sys.executable, '-c', inner])\n"       # its parent is gone at once
                 "sys.stdout.flush(); time.sleep(60)\n")
@@ -334,7 +438,7 @@ class FirstInLineTest(Base):
         self.until(lambda: self.started("late"), "the ordinary run still runs after")
 
     def test_the_env_flag_puts_a_run_first(self):
-        self.check_first(HR_HEAVY_PRIORITY="1")
+        self.check_first(PRODUCER_HEAVY_PRIORITY="1")
 
     def test_a_priority_file_match_puts_a_run_first(self):
         (self.slots / heavy.PRIORITY_FILE).parent.mkdir(parents=True, exist_ok=True)
@@ -391,7 +495,7 @@ class OldCopyTest(Base):
         self.until(lambda: self.started("a"), "one holder")
         inner = [sys.executable, str(TOOLS / "heavy.py"), "run", "--", sys.executable, str(self.tmp / "work.py"), "in", "0"]
         self.write("outer.py", "import os,subprocess,sys\n"
-                               "env=dict(os.environ); env.pop('HR_HEAVY_HELD', None)\n"
+                               "env=dict(os.environ); env.pop('PRODUCER_HEAVY_HELD', None)\n"
                                f"sys.exit(subprocess.call({inner!r}, env=env))\n")
         outer = self.start([sys.executable, str(TOOLS / "heavy.py"), "run", "--", sys.executable, str(self.tmp / "outer.py")])
         self.assertEqual(outer.wait(timeout=15), 0, "the nested run must not wait for its own parent")
@@ -525,7 +629,8 @@ class SlotExpiryTest(Base):
         self.addCleanup(lambda: [os.close(fd) for fd in fds])
         for index in range(4):                      # four runs under the owner's override
             fds.append(heavy.acquire(f"run-{index}", directory=str(self.slots),
-                                     pid=holder.pid if index == 3 else other.pid))
+                                     pid=holder.pid if index == 3 else other.pid,
+                                     owner=f"task:slot{index}"))
         self.assertEqual(len(heavy.holders(str(self.slots))), 4, heavy.status_lines(str(self.slots)))
         self.paper("4 until=2020-01-01T00:00:00Z")  # its end passes while those four runs are still alive
         self.assertEqual(heavy.slot_count(str(self.slots)), heavy.SLOTS, "the override is over")
@@ -640,7 +745,7 @@ class LauncherTest(Base):
     def test_the_tab_line_exports_both_halves_into_the_shell_that_runs_the_seat(self):
         line = worker.heavy_prefix('python3 -c "import os; print(os.environ[\'NODE_OPTIONS\']); print(os.environ[\'PYTHONPATH\'])"',
                                    windows=False)
-        env = dict(self.env, NODE_OPTIONS="--max-old-space-size=100", HR_HEAVY_GATE="off")
+        env = dict(self.env, NODE_OPTIONS="--max-old-space-size=100", PRODUCER_HEAVY_GATE="off")
         out = subprocess.run(["bash", "-c", line], env=env, capture_output=True, text=True, check=True).stdout.split("\n")
         self.assertIn("heavy_gate.cjs", out[0])
         self.assertIn("--max-old-space-size=100", out[0], "an existing option survives")
@@ -663,6 +768,59 @@ class LauncherTest(Base):
         (tree / "tools").mkdir(parents=True)
         (tree / ".git").write_text(f"gitdir: {main}/.git/worktrees/wt\n", encoding="utf-8")
         self.assertEqual(worker.main_root(tree / "tools" / "worker.py"), main.resolve())
+
+    def test_a_run_refused_for_cpu_keeps_its_place_in_line(self):
+        """The capacity gate gave the slot back and the run went to the END of the line."""
+        seen = []
+        real_slot, real_sleep, real_refill = heavy.slot, worker.time.sleep, worker.guardian.REFILL_SECONDS
+
+        class Verdict:
+            def __init__(self, busy):
+                self.busy = busy
+
+            def text(self):
+                return "CPU 99% > 90%"
+
+        answers = [Verdict(True), Verdict(False)]
+        rival = []
+
+        def spy(label, **kwargs):
+            path, fd = heavy._ticket(str(self.slots), since=kwargs.get("since"))
+            seen.append((os.path.basename(path), [os.path.basename(p) for p in heavy.waiting(self.slots, before=path)]))
+            os.unlink(path)
+            os.close(fd)
+            return real_slot(label, **kwargs)
+
+        def newcomer(seconds):
+            if seconds == 0.123 and not rival:
+                rival.append(heavy._ticket(str(self.slots)))      # another run joins while this one waits for CPU
+                return
+            real_sleep(min(seconds, 0.05))
+
+        class Guard:
+            runtime = self.tmp / "runtime"
+
+            @staticmethod
+            def _launch_gate(count, launch=False):
+                return answers.pop(0)
+
+        class Bench:
+            guardian, own_handle, heavy_dir = Guard, "", str(self.slots)
+
+        (Guard.runtime / "capacity").mkdir(parents=True)
+        self.slots.mkdir(exist_ok=True)
+        self.addCleanup(setattr, heavy, "slot", real_slot)
+        self.addCleanup(setattr, worker.time, "sleep", real_sleep)
+        self.addCleanup(setattr, worker.guardian, "REFILL_SECONDS", real_refill)
+        before = os.environ.pop(heavy.HELD_ENV, None)
+        if before is not None:
+            self.addCleanup(os.environ.__setitem__, heavy.HELD_ENV, before)
+        heavy.slot, worker.time.sleep, worker.guardian.REFILL_SECONDS = spy, newcomer, 0.123
+        self.assertEqual(worker.heavy(Bench, [sys.executable, "-c", "pass"]), 0)
+        self.assertEqual(len(rival), 1, "the newcomer stood in line during the pause")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[1][1], [], "nobody who came later stands ahead of the refused run")
+        os.close(rival[0][1])
 
     def test_launch_puts_the_gate_into_the_tab_and_the_note_names_the_rule(self):
         source = (TOOLS / "worker.py").read_text(encoding="utf-8")

@@ -42,6 +42,7 @@ import paths
 import producer_mailbox
 
 PROJECT = paths.PROJECT
+DOCTOR_ORDER_LINES = 10
 RUNTIME = paths.RUNTIME
 SUPERVISOR = paths.SUPERVISOR
 CHECKPOINT = paths.CHECKPOINT
@@ -208,9 +209,17 @@ def _git_line() -> str:
     return f"git          : {len(dirty)} dirty path(s){unborn}"
 
 
+def _space_line() -> str:
+    root = paths.space_root()
+    if root is None:
+        return "owner (work/agents/registers)"
+    return f"{paths.active_space()} ({root.relative_to(PROJECT).as_posix()}/)"
+
+
 def command_status(_args: argparse.Namespace) -> int:
     run = bound_run()
     print(f"project      : {paths.project_name()} ({PROJECT})")
+    print(f"space        : {_space_line()}")
     print(f"Run          : {run or 'not bound (python tools/producer.py bind-run <run_id>)'}")
     conflicts = paths.run_conflicts()
     if conflicts:
@@ -295,7 +304,11 @@ def doctor_checks() -> list[tuple[str, str, str]]:
     if not (PROJECT / ".git").exists():
         add("WARN", "not a git repository", "run `git init` (setup.py does it) so commits and reviews work")
     elif hook.exists() and "knowledge_gate" in hook.read_text(encoding="utf-8", errors="replace"):
-        add("ok", "commit-msg hook installed")
+        if "commit_msg_guard.py" in hook.read_text(encoding="utf-8", errors="replace"):
+            add("ok", "commit-msg hook installed (with the message guard)")
+        else:
+            add("WARN", "commit-msg hook predates the commit-message guard",
+                "run `python tools/knowledge_gate.py install`")
     else:
         add("WARN", "commit-msg hook is not installed", "run `python tools/knowledge_gate.py install`")
     try:
@@ -326,10 +339,12 @@ def doctor_checks() -> list[tuple[str, str, str]]:
         add("WARN", "the mailbox has rows but no cursor", "python tools/mailbox_cursor.py, then ack the last handled line")
     else:
         add("ok", "mailbox cursor " + ("present" if cursor.is_file() else "not needed yet (no mail)"))
+    add("ok", f"space {_space_line()}")
     language = paths.owner_language()
     other = "en" if language == "ru" else "ru"
-    stray = [p for kind in ("digest", "unanswered") if not paths.owner_page(kind, language).exists()
-             and paths.owner_page(kind, other).exists() for p in [paths.owner_page(kind, other)]]
+    stray = [] if paths.space_root() is not None else [
+        p for kind in ("digest", "unanswered") if not paths.owner_page(kind, language).exists()
+        and paths.owner_page(kind, other).exists() for p in [paths.owner_page(kind, other)]]
     if stray:
         add("WARN", f"owner pages are in the other language ({stray[0].name})",
             f"run `python tools/setup.py --lang {language}` to localise the untouched seed pages")
@@ -347,6 +362,22 @@ def doctor_checks() -> list[tuple[str, str, str]]:
                 "python tools/structure_check.py" if problem else "")
     except Exception:  # noqa: BLE001 - the doctor must not crash on an optional check
         pass
+    try:
+        import order_check
+        if not (PROJECT / ".git").exists():
+            found = []
+        else:
+            found = order_check.check(PROJECT)
+        for line in found[:DOCTOR_ORDER_LINES]:
+            add("WARN", line, "docs/playbook/ORDER.md says why; `python tools/order_check.py` lists them all")
+        if len(found) > DOCTOR_ORDER_LINES:
+            add("WARN", f"order: {len(found) - DOCTOR_ORDER_LINES} more", "python tools/order_check.py")
+        if not found:
+            add("ok", "the repository is in order (links, reports, pages, caps, branches)")
+    except Exception as exc:  # noqa: BLE001 - the doctor must not crash on an optional check
+        add("WARN", f"the order check failed: {type(exc).__name__}: {exc}", "python tools/order_check.py")
+    if not (PROJECT / "work/agents/knowledge/INDEX.md").is_file():
+        add("WARN", "work/agents/knowledge/INDEX.md is missing", "run `python tools/setup.py` (creates the index and a sample area)")
     return rows
 
 
@@ -487,9 +518,8 @@ def command_rotation_alarm(args: argparse.Namespace) -> int:
         target = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if target <= now_local:
             target += timedelta(days=1)
-        seconds = int((target - now_local).total_seconds())
-        command = ["systemd-run", "--user", f"--on-active={seconds}s",
-                   f"--unit=producer-rotate-{project_slug()}-{int(time.time())}",
+        command = ["systemd-run", "--user", f"--on-calendar={target:%Y-%m-%d %H:%M:%S}",
+                   "--timer-property=AccuracySec=1s", f"--unit=producer-rotate-{project_slug()}-{int(time.time())}",
                    sys.executable, script, "rotation-alarm", "--fire"]
     completed = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False,
                                creationflags=_hidden())

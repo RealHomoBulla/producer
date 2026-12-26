@@ -1,0 +1,22 @@
+  text 26
+❯ text 27
+  text 28
+  text 29
+  text 30
+  text 31
+  text 32
+  text 33
+  text 34
+  text 35
+  text 36
+  text 37
+  text 38
+❯ text 39
+● text 40
+  ⎿  $ a command line of the seat
+     text 42
+✽ Herding… (1h 53m 57s · ↓ 44.6k tokens · thinking with high effort)
+──────────────────────────────────────────────────────────────────────────────
+❯
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 1 shell · esc to interrupt · ↓ to manage

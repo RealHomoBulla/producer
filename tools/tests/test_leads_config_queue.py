@@ -113,14 +113,14 @@ class LaneKeyTest(unittest.TestCase):
     def test_key_is_the_name_before_the_colon(self):
         self.assertEqual(guardian.lane_key("MASTERY-L7: lane L7 of docs/learning/MASTERY_LOOP.md — ALL of the brief"),
                          "mastery-l7")
-        self.assertEqual(guardian.lane_key("  RJ-01 :  Reader/Jungle redesign card"), "rj-01")
+        self.assertEqual(guardian.lane_key("  AB-01 :  Header/Footer redesign card"), "ab-01")
 
     def test_title_without_a_colon_is_its_own_key(self):
         self.assertEqual(guardian.lane_key("Next app slice"), "next app slice")
 
     def test_retired_marker_is_a_different_key(self):
-        self.assertNotEqual(guardian.lane_key("[RETIRED gen154 2026-11-11: stale] RJ-01: Reader"),
-                            guardian.lane_key("RJ-01: Reader"))
+        self.assertNotEqual(guardian.lane_key("[RETIRED 2026-01-11: stale] AB-01: Header"),
+                            guardian.lane_key("AB-01: Header"))
 
 
 class CallerLeadTest(unittest.TestCase):

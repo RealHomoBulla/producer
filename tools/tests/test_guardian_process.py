@@ -35,19 +35,67 @@ def test_instance_lock_is_exclusive_and_released(workdir):
     assert InstanceLock.held(path) is False
 
 
-def test_status_says_stopped_without_a_lock_even_if_a_stale_pid_file_exists(workdir, monkeypatch, capsys):
-    monkeypatch.setenv("GUARDIAN_RUNTIME", str(workdir))
-    (workdir / "guardian.pid").write_text(json.dumps({"pid": os.getpid(), "token": "t"}), encoding="utf-8")
+@pytest.fixture
+def status_runtime(tmp_path, monkeypatch, _reaper_temp_root):
+    # GUARDIAN_RUNTIME alone leaves load_config() and the queue on the checkout.
+    project = tmp_path / "project"
+    runtime = project / ".runtime"
+    backup = project / "backup"
+    runtime.mkdir(parents=True)
+    backup.mkdir()
+    toml = project / "producer.toml"
+    toml.write_text(f"[guardian]\ndisk_backup_root = {json.dumps(str(backup))}\n", encoding="utf-8")
+    monkeypatch.setattr(guardian.paths, "PROJECT", project)
+    monkeypatch.setattr(guardian.paths, "RUNTIME", runtime)
+    monkeypatch.setenv("GUARDIAN_RUNTIME", str(runtime))
+
+    assert guardian.paths.PROJECT.resolve(strict=True) == project
+    assert (guardian.paths.PROJECT / "producer.toml").resolve(strict=True) == toml
+    assert guardian.runtime_dir().resolve(strict=True) == runtime
+    assert Path(guardian.load_config(strict=True).disk.backup_root).resolve(strict=True) == backup
+    assert guardian.disk_guard.CACHE_ROOT.resolve(strict=True) == _reaper_temp_root / "suite"
+    assert Path(guardian.CHILD_WT_ROOT).resolve(strict=True) == _reaper_temp_root / "lanes"
+
+    # Check the actual status call too, before copies_line lists the backup.
+    copies_line = guardian.disk_guard.copies_line
+    calls = []
+
+    def checked_copies_line(cache_root, runtime_dir, cfg):
+        assert cache_root.resolve(strict=True) == _reaper_temp_root / "suite"
+        assert runtime_dir.resolve(strict=True) == runtime
+        assert Path(cfg.backup_root).resolve(strict=True) == backup
+        calls.append(cfg.backup_root)
+        return copies_line(cache_root, runtime_dir, cfg)
+
+    monkeypatch.setattr(guardian.disk_guard, "copies_line", checked_copies_line)
+    yield runtime
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+def test_disk_backup_root_uses_current_default_unless_configured(tmp_path, monkeypatch, explicit):
+    default = tmp_path / "default"
+    override = tmp_path / "override"
+    default.mkdir()
+    override.mkdir()
+    monkeypatch.setattr(guardian.disk_guard, "BACKUP_ROOT", str(default))
+    setting = f"disk_backup_root = {json.dumps(str(override))}\n" if explicit else ""
+    (tmp_path / "producer.toml").write_text("[guardian]\n" + setting, encoding="utf-8")
+    assert guardian.disk_guard.DiskConfig().backup_root == str(default)
+    assert guardian.load_config(tmp_path, strict=True).disk.backup_root == str(override if explicit else default)
+
+
+def test_status_says_stopped_without_a_lock_even_if_a_stale_pid_file_exists(status_runtime, capsys):
+    (status_runtime / "guardian.pid").write_text(json.dumps({"pid": os.getpid(), "token": "t"}), encoding="utf-8")
     assert guardian.main(["status"]) == 0
     assert "Guardian: stopped" in capsys.readouterr().out
 
 
-def test_status_flags_a_hung_guardian_whose_heartbeat_is_stale(workdir, monkeypatch, capsys):
-    monkeypatch.setenv("GUARDIAN_RUNTIME", str(workdir))
-    lock = InstanceLock(workdir / "guardian.lock")
+def test_status_flags_a_hung_guardian_whose_heartbeat_is_stale(status_runtime, capsys):
+    lock = InstanceLock(status_runtime / "guardian.lock")
     assert lock.acquire()
     try:
-        (workdir / "guardian.json").write_text(json.dumps(
+        (status_runtime / "guardian.json").write_text(json.dumps(
             {"lastTick": "x", "lastTickEpoch": time.time() - 3600, "intervalSeconds": 60}), encoding="utf-8")
         assert guardian.main(["status"]) == 0
         assert "STALE" in capsys.readouterr().out
@@ -55,9 +103,8 @@ def test_status_flags_a_hung_guardian_whose_heartbeat_is_stale(workdir, monkeypa
         lock.release()
 
 
-def test_status_shows_degraded_and_unverifiable_inventory(workdir, monkeypatch, capsys):
-    monkeypatch.setenv("GUARDIAN_RUNTIME", str(workdir))
-    (workdir / "guardian.json").write_text(json.dumps(
+def test_status_shows_degraded_and_unverifiable_inventory(status_runtime, capsys):
+    (status_runtime / "guardian.json").write_text(json.dumps(
         {"lastTick": "x", "degraded": True, "consecutiveErrors": 3, "lastError": "boom", "inventory": "unverifiable"}),
         encoding="utf-8")
     guardian.main(["status"])

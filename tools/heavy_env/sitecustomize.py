@@ -12,7 +12,7 @@ def _heavy():
     global _heavy_module
     if _heavy_module is None:
         import importlib.util
-        spec = importlib.util.spec_from_file_location("hr_heavy_gate", os.path.join(os.path.dirname(_HERE), "heavy.py"))
+        spec = importlib.util.spec_from_file_location("producer_heavy_gate", os.path.join(os.path.dirname(_HERE), "heavy.py"))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         _heavy_module = module
@@ -65,7 +65,7 @@ def _old_heavy_target(argv):
 
 
 def _install():
-    if os.name == "nt" or os.environ.get("HR_HEAVY_GATE", "").strip().lower() == "off":
+    if os.name == "nt" or os.environ.get("PRODUCER_HEAVY_GATE", "").strip().lower() == "off":
         return
     try:
         argv = list(getattr(sys, "orig_argv", []))
@@ -78,11 +78,6 @@ def _install():
         line = " ".join(argv)
         if "run_all.py" in line or "pytest" in line or "py.test" in line or "unittest" in line:
             heavy = _heavy()
-            if "pytest" in line or "py.test" in line:
-                code = heavy.offload_automatic(argv, os.getcwd())
-                if code is not None:
-                    # SystemExit inside sitecustomize is reported by CPython as a fatal startup error.
-                    os._exit(128 - code if code < 0 else code)
             why = heavy.classify_python(argv, os.getcwd())
             if why:
                 heavy.take_for_process(why)

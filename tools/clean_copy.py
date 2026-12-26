@@ -8,7 +8,8 @@ python3 tools/clean_copy.py refresh <dest|name> --rev <sha>
 python3 tools/clean_copy.py release <dest|name> [--apply]
 python3 tools/clean_copy.py reap [--apply]
 
-Importable: make, refresh, release, remove, check_dest, ram_backed, resolve_dest, report_refs, main(argv)."""
+Importable: make, refresh, release, remove, check_dest, ram_backed, resolve_dest, git_worktree_holding,
+report_refs, main(argv)."""
 from __future__ import annotations
 
 import argparse
@@ -25,7 +26,8 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -111,9 +113,28 @@ def _du(path: str) -> int:
         return 0
 
 
+def git_worktree_holding(path: str) -> str:
+    """The work tree the path at ``path`` sits INSIDE, or "" — the nearest ancestor with a `.git` entry (a folder, the
+    gitfile of a linked worktree, a symlink). The path itself is not probed: a copy may be a worktree root."""
+    probe = os.path.dirname(os.path.realpath(os.path.abspath(path)))
+    while True:
+        if os.path.lexists(os.path.join(probe, ".git")):
+            return probe
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return ""
+        probe = parent
+
+
 def resolve_dest(dest: str) -> str:
+    r"""A bare name lands under the managed allocator root; a name with a separator is the caller's own path."""
     root = scratch_allocator.SUITE / scratch_allocator.ALLOCATION_ROOT
-    return dest if os.sep in dest else str(root / dest)
+    out = dest if os.sep in dest else str(root / dest)
+    holder = git_worktree_holding(out)
+    if holder and not os.path.isfile(os.path.join(out, MARKER)):
+        raise Refused(f"{out} is inside the git work tree {holder}: a copy written there becomes untracked paths in"
+                      f" that tree; pass a bare name (under {root}) or an absolute path outside every git work tree")
+    return out
 
 
 def _mounts() -> list[tuple[str, str]]:
@@ -600,13 +621,142 @@ def _worker_identity(allocator: scratch_allocator.Allocator) -> tuple[str, str]:
     return (task, handle) if task else (f"local_{os.getppid()}", "")
 
 
-def _allocate_owner(allocator: scratch_allocator.Allocator, dest: str, sha: str, size: int, kind: str) -> None:
+def _allocate_owner(allocator: scratch_allocator.Allocator, dest: str, sha: str, size: int, kind: str) -> tuple[str, str]:
     from disk_guard import terminal_identity
 
     task, handle = _worker_identity(allocator)
     terminal = terminal_identity(handle) if handle else {}
     scratch_allocator.mark(Path(dest), task=task, handle=handle, revision=sha, size=size, kind=kind,
                            incarnation=terminal.get("incarnation", ""), tab=terminal.get("tab", ""))
+    return task, handle
+
+
+def _metadata(path: Path) -> str:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise Refused("expected regular linked worktree metadata")
+    return path.read_text().removesuffix("\n")
+
+
+class _FreshWorktree:
+    """Keep the original reservation and registration fixed across every write boundary."""
+
+    def __init__(self, allocator, path, sha, branch):
+        self.allocator, self.path, self.sha = allocator, path, sha
+        self.symbol = f"refs/heads/{branch}" if branch else "HEAD"
+        self.common = allocator.project / ".git"
+        self.original = scratch_allocator.identity(path)
+        self.common_id = scratch_allocator.identity(self.common)
+        self.admin = None
+        self.owner = None
+        self.safe = False
+
+    def require(self, ok, reason):
+        if not ok:
+            self.safe = False
+            raise Refused(f"{self.path}: unsafe worktree {reason}")
+
+    def verify(self, *, registering=False):
+        # A failed check is sticky for the exception handler. A subsequent
+        # successful lookup must never authorize removal after a mismatch.
+        self.safe = False
+        try:
+            path = self.path
+            self.require(self.allocator.new_path(path) and path == path.resolve()
+                         and scratch_allocator.identity(path) == self.original
+                         and path.stat().st_uid == os.geteuid(), "directory")
+            self.require(scratch_allocator.identity(self.common) == self.common_id, "common directory")
+            pointer = _metadata(path / ".git")
+            self.require(pointer.startswith("gitdir: "), "pointer")
+            admin = (path / pointer[8:]).resolve(strict=True)
+            self.require(admin.parent == self.common / "worktrees" and admin.stat().st_uid == os.geteuid()
+                         and Path(os.path.abspath(path / pointer[8:])) == admin, "private gitdir")
+            if registering:
+                self.admin, self.admin_id = admin, scratch_allocator.identity(admin)
+            self.require(admin == self.admin and scratch_allocator.identity(admin) == self.admin_id, "registration")
+            self.require(Path(os.path.abspath(admin / _metadata(admin / "gitdir"))) == path / ".git"
+                         and (admin / _metadata(admin / "commondir")).resolve(strict=True) == self.common
+                         and _metadata(admin / "locked") == scratch_allocator.WORKTREE_LOCK, "backlink or lock")
+            expected = self.sha if self.symbol == "HEAD" else "ref: " + self.symbol
+            self.require(_metadata(admin / "HEAD") == expected and self.symbol not in ("refs/heads/main", "refs/heads/master"), "HEAD")
+            self.require(not any((admin / name).is_symlink() for name in
+                                 ("index", "config.worktree", "info", "info/sparse-checkout")), "metadata link")
+            if registering:
+                self.require(not os.path.lexists(path / ".runtime"), "existing owner directory")
+            else:
+                self.require(self.owner and scratch_allocator.owner(path) == self.owner, "owner")
+            resolved = _git(str(path), "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir",
+                            "--show-toplevel", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
+            self.require(resolved == [str(admin), str(self.common), str(path), self.sha, self.symbol], "Git context")
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise Refused(f"{self.path}: cannot verify linked worktree") from exc
+        self.safe = not registering
+
+    def mark(self, size):
+        self.verify(registering=True)
+        task, handle = _allocate_owner(self.allocator, str(self.path), self.sha, size, "worktree")
+        row = scratch_allocator.owner(self.path)
+        self.require(row and (row.get("dev"), row.get("ino")) == self.original and
+                     (row.get("kind"), row.get("rev"), row.get("task"), row.get("handle")) ==
+                     ("worktree", self.sha, task, handle), "allocation marker")
+        self.owner = row
+        self.verify()
+
+
+def _operation_log(project):
+    runtime = project / ".runtime"
+    runtime.mkdir(mode=0o700, exist_ok=True)
+    directory = os.open(runtime, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open("worktree-operations.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT |
+                     os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+    finally:
+        os.close(directory)
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077
+            or info.st_nlink != 1):
+        os.close(fd)
+        raise Refused("unsafe worktree operation log")
+    return os.fdopen(fd, "a", encoding="utf-8", buffering=1)
+
+
+def _linked_git(tree, operation, *args, stdin=None):
+    """Pin both directories across spawn. Never rely on Git searching up from cwd."""
+    with ExitStack() as stack:
+        log = stack.enter_context(_operation_log(tree.allocator.project))
+        tree.verify()
+        tree.require(not os.path.lexists(tree.admin / "index"), "existing index")
+        fds = []
+        for directory, expected in ((tree.admin, tree.admin_id), (tree.path, tree.original)):
+            fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            tree.require((info.st_dev, info.st_ino) == expected, "directory at spawn")
+            fds.append(fd)
+        argv = ["git", f"--git-dir=/proc/self/fd/{fds[0]}", f"--work-tree=/proc/self/fd/{fds[1]}", *args]
+        context = dict(operation=operation, task=tree.owner["task"], parentPid=os.getpid(),
+                       cwd=str(tree.path), topLevel=str(tree.path), gitdir=str(tree.admin),
+                       commonDir=str(tree.common), symbolicHead=tree.symbol, old=tree.sha, target=tree.sha,
+                       start=datetime.now(timezone.utc).isoformat())
+        with subprocess.Popen(argv, cwd=f"/proc/self/fd/{fds[1]}", pass_fds=fds,
+                              env=dict(scratch_allocator.git_env(), GIT_OPTIONAL_LOCKS="0"),
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as child:
+            context["childPid"] = child.pid
+            print(json.dumps(dict(context, outcome="started")), file=log)
+            _, stderr = child.communicate(stdin.encode() if stdin else None)
+            print(json.dumps(dict(context, finish=datetime.now(timezone.utc).isoformat(),
+                                  outcome=child.returncode)), file=log)
+            if child.returncode:
+                raise Refused(f"worktree {operation} failed: {stderr.decode('utf-8', 'replace')[:300]}")
+
+
+def _drop_shell(allocator, path: Path, original: tuple[int, int]) -> None:
+    """A refused allocation leaves no registered, locked, empty worktree behind. Only the directory this call made,
+    still registered and still without an index or a file, is removed. (A killed one: `release` takes the shell.)"""
+    import disk_guard
+
+    if (allocator.new_path(path) and path.is_dir() and scratch_allocator.identity(path) == original
+            and path in scratch_allocator.registered(allocator.project) and disk_guard.empty_shell(path)):
+        _git(str(allocator.project), "worktree", "remove", "--force", "--force", str(path))
 
 
 def allocate_worktree(dest: str, *, rev: str = "HEAD", branch: str | None = None, main: str = MAIN) -> str:
@@ -615,33 +765,53 @@ def allocate_worktree(dest: str, *, rev: str = "HEAD", branch: str | None = None
     _guard_not_main(str(path), main)
     if not allocator.new_path(path):
         raise Refused(f"{path}: allocate new worktrees under {allocator.managed}")
+    path = path.parent.resolve() / path.name
+    if branch in ("main", "master") or (branch and branch.startswith("-")):
+        raise Refused("unsafe worktree branch")
+    common = _git(main, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip("\n")
+    if common != str(allocator.project / ".git"):
+        raise Refused("unexpected worktree source")
     sha = _rev(main, rev)
     size = _estimate(main, sha)
-    floor = scratch_allocator.FREE_FLOOR if allocator.suite == scratch_allocator.SUITE else 0
+    floor = scratch_allocator.free_floor(allocator.project) if allocator.suite == scratch_allocator.SUITE else 0
     with allocator.reserve(path, size, floor=floor):
         try:
             path.mkdir(mode=0o700)
         except FileExistsError as exc:
             raise Refused(f"{path} already exists") from exc
-        original = scratch_allocator.identity(path)
+        tree = _FreshWorktree(allocator, path, sha, branch)
         # Older Guardian revisions enumerate all registered worktrees. A Git lock
         # keeps this one out of their stray pass, even after the owning PID exits.
         mode = ["-b", branch] if branch else ["--detach"]
         try:
             _git(main, "worktree", "add", "--no-checkout", "--lock", "--reason", scratch_allocator.WORKTREE_LOCK,
                  *mode, str(path), sha)
-            _allocate_owner(allocator, str(path), sha, size, "worktree")
-            sparse = slim_worktree(str(path), fresh=True)
-            _git(str(path), "reset", "--hard", sha)
+        except BaseException:
+            # Only an empty, unregistered directory we created can be reclaimed here.
+            if (allocator.new_path(path) and path.exists() and scratch_allocator.identity(path) == tree.original
+                    and not any(path.iterdir()) and path not in scratch_allocator.registered(allocator.project)):
+                path.rmdir()
+            raise
+        try:
+            tree.mark(size)
+        except BaseException:
+            _drop_shell(allocator, path, tree.original)
+            raise
+        try:
+            sparse = slim_worktree(str(path), fresh=True, tree=tree)
+            _linked_git(tree, "populate", "read-tree", "-m", "-u", "HEAD")
+            tree.verify()
             installed = link_worktree(str(path), main=str(allocator.project), prepared=sparse)
-            scratch_allocator.record_size(path, _du(str(path)))
+            measured = _du(str(path))
+            tree.verify()
+            scratch_allocator.record_size(path, measured)
             return installed
         except BaseException:
-            if path.exists() and scratch_allocator.identity(path) == original:
-                if path in scratch_allocator.registered(allocator.project):
-                    _git(main, "worktree", "remove", "--force", "--force", str(path))
-                else:
-                    path.rmdir()
+            if tree.safe:
+                listing = _git(str(allocator.project), "worktree", "list", "--porcelain", "-z")
+                tree.require(listing.split("\0").count(f"worktree {path}") == 1, "ambiguous removal")
+                tree.verify()
+                _git(str(allocator.project), "worktree", "remove", "--force", "--force", str(path))
             raise
 
 
@@ -660,19 +830,24 @@ def slim_patterns(today: "datetime.date | None" = None, keep_days: int = SLIM_KE
     return pats
 
 
-def slim_worktree(dest: str, *, fresh: bool = False) -> str:
+def slim_worktree(dest: str, *, fresh: bool = False, tree: _FreshWorktree | None = None) -> str:
     """Apply `slim_patterns` to a fresh, clean worktree. FULL_CHECKOUT=1 or a dirty tree skips it."""
     if os.environ.get("FULL_CHECKOUT") == "1":
         return "full checkout (FULL_CHECKOUT=1)"
     if not fresh:
         st = subprocess.run(["git", "-C", dest, "status", "--porcelain", "--untracked-files=no"],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, env=scratch_allocator.git_env())
         if st.returncode != 0 or st.stdout.strip():
             return "slim skipped (tree not clean)"
-    r = subprocess.run(["git", "-C", dest, "sparse-checkout", "set", "--no-cone", "--stdin"],
-                       input="\n".join(slim_patterns()) + "\n", capture_output=True, text=True)
-    if r.returncode != 0:
-        return f"slim skipped ({r.stderr.strip()[:120]})"
+    args = ["sparse-checkout", "set", "--no-cone", "--stdin"]
+    patterns = "\n".join(slim_patterns()) + "\n"
+    if tree is not None:
+        _linked_git(tree, "sparse", *args, stdin=patterns)
+    else:
+        r = subprocess.run(["git", "-C", dest, *args], input=patterns, capture_output=True, text=True,
+                           env=scratch_allocator.git_env())
+        if r.returncode != 0:
+            return f"slim skipped ({r.stderr.strip()[:120]})"
     return ("slim: reports dated > 3 days ago not checked out (read one: git show HEAD:<path>; need to edit one: "
             "git sparse-checkout add '/<path>')")
 
@@ -705,7 +880,8 @@ def make(dest: str, *, rev: str = "HEAD", main: str = MAIN, with_reports: bool =
         raise Refused(f"{dest}: allocate new copies under {allocator.managed}")
     sha = _rev(main, rev)
     size = _estimate(main, sha, paths) if allocator else 0
-    floor = scratch_allocator.FREE_FLOOR if allocator and allocator.suite == scratch_allocator.SUITE else 0
+    floor = (scratch_allocator.free_floor(allocator.project)
+             if allocator and allocator.suite == scratch_allocator.SUITE else 0)
     with allocator.reserve(Path(dest), size, floor=floor) if allocator else nullcontext():
         if not allocator:
             return _make(dest, sha, main, with_reports, copy_media, None, size, paths)
@@ -852,7 +1028,7 @@ def refresh(dest: str, *, rev: str = "HEAD", main: str = MAIN, worker: bool = Tr
         if not task or owner.get("task") != task:
             raise Refused(f"{dest}: allocate a fresh copy for this task")
         # Refresh may restore drifted files as well as applying the revision delta.
-        floor = scratch_allocator.FREE_FLOOR if allocator.suite == scratch_allocator.SUITE else 0
+        floor = scratch_allocator.free_floor(allocator.project) if allocator.suite == scratch_allocator.SUITE else 0
         with allocator.reserve(Path(dest), _estimate(main, sha), floor=floor):
             if scratch_allocator.owner(Path(dest)) != owner:
                 raise Refused(f"{dest}: allocation owner changed")
@@ -902,12 +1078,54 @@ def _refresh(dest: str, sha: str, main: str, old: dict) -> dict:
 def remove(dest: str, *, main: str = MAIN) -> int:
     dest = os.path.abspath(resolve_dest(dest))
     _guard_not_main(dest, main)
+    if not os.path.isfile(os.path.join(dest, MARKER)) and os.path.isfile(os.path.join(dest, ".git")):
+        raise Refused(f"{dest} is a Git worktree, not a clean copy; give it back with "
+                      f"`python3 tools/clean_copy.py release {dest} --apply`")
     _read_marker(dest)
     if _allocator(main):
         raise Refused("worker copies are reaped after task settlement; use `clean_copy.py inventory` to see the hold")
     size = _du(dest)
     shutil.rmtree(dest)  # rmtree unlinks symlinks, it never descends into their targets
     return size
+
+
+RELEASE_IDLE_SECONDS = 3600  # a copy with no allocation record has no process to ask: an hour of quiet stands in
+
+
+def _marker_only_rev(path: Path, allocator: scratch_allocator.Allocator) -> tuple[str, str]:
+    r"""The rev of a copy this tool made under the managed root and never allocated, and why it is not one."""
+    from disk_guard import COPY_MARKER, _marked_rev
+
+    if os.path.islink(path) or not path.is_dir() or path.parent != allocator.managed:
+        return "", " (not a copy one level under the managed root)"
+    if os.path.lexists(path / ".git"):
+        return "", " (a checkout has an owner of its own)"
+    marker = path / COPY_MARKER
+    if marker.is_symlink() or not marker.is_file():
+        return "", f" (no {COPY_MARKER} naming this project)"
+    rev = _marked_rev(path, allocator.project)
+    if not rev:
+        return "", f" (no {COPY_MARKER} naming this project)"
+    idle = time.time() - marker.stat().st_mtime
+    if idle < RELEASE_IDLE_SECONDS:
+        raise Refused(f"{path}: no allocation record, so it must be idle {RELEASE_IDLE_SECONDS // 60} min before a"
+                      f" release; idle {int(idle)} s")
+    return rev, ""
+
+
+def _keep_first(project: Path, copy: Path, head: str, worktree: bool) -> str:
+    """After a failed backup push: name the branch or the bundle that keeps the commit, then release."""
+    short = head[:12] or "HEAD"
+    branch = f"git -C {project} branch keep-{short} {head or 'HEAD'}"
+    bundle = project / ".runtime" / f"keep-{short}.bundle"
+    if worktree:
+        how = f"in a branch (`{branch}`) or a bundle (`git -C {copy} bundle create {bundle} HEAD`)"
+        what = "its HEAD"
+    else:
+        bundle_cmd = f"git -C {project} bundle create {bundle} keep-{short}"
+        how = f"in a branch (`{branch}`), or a bundle of that branch (`{bundle_cmd}`)"
+        what = "its commit"
+    return f"{what} {short} is kept by no branch and no remote; keep the commit first {how}, then release"
 
 
 def release(dest: str, *, main: str = MAIN, apply: bool = False) -> dict:
@@ -922,24 +1140,59 @@ def release(dest: str, *, main: str = MAIN, apply: bool = False) -> dict:
     _guard_not_main(str(path), main)
     if not allocator.permits(path):
         raise Refused(f"{path}: outside allocator roots")
+    # A home folder can have two names (one is a link to the other). Every record, lock and hold below is matched by
+    # path, so the tree gets its one real name here. ``permits`` has refused a linked leaf.
+    path = path.resolve()
     project = allocator.project
     runtime = project / ".runtime"
     # Manual releases wait in their own line, so admissions go on while a backup is written. The claim keeps every
     # allocation off this one path, and the pass lock below keeps the Guardian off it.
     with allocator.locked("release.lock") if apply else nullcontext(), \
             allocator.claimed(path) if apply else nullcontext():
-        with disk_guard._PassLock(runtime, enabled=apply) as locked:
+        wait = scratch_allocator.LOCK_WAIT_SECONDS if apply else 0.0
+        with disk_guard._PassLock(runtime, enabled=apply, wait=wait) as locked:
             if not locked:
-                raise Refused("another owner pass holds the lock")
+                raise Refused("another owner pass holds the lock" if not wait else
+                              f"another owner pass holds the lock: still busy after {wait:g} s in line;"
+                              " retry after the current pass")
+            task, handle = _worker_identity(allocator)
             mark = owner(path)
             is_worktree = (path / ".git").is_file()
             candidate = disk_guard.Candidate(path, "worktree" if is_worktree else "clean", is_worktree,
                                              reason="explicit allocation release")
             legacy = disk_guard.owned_records(runtime, [candidate]).get(str(path)) if not mark else None
             record = mark or legacy or {}
+            if not record and is_worktree and path.parent == allocator.managed and disk_guard.empty_shell(path):
+                # Killed before its marker: nothing to protect but an allocation still running, so an hour of quiet.
+                idle = time.time() - (path / ".git").stat().st_mtime
+                reason = disk_guard.worktree_locks(project).get(os.path.realpath(path))
+                if reason not in (None, scratch_allocator.WORKTREE_LOCK):
+                    raise Refused(f"{path}: {disk_guard.LOCKED_KEPT}")
+                if idle < RELEASE_IDLE_SECONDS:
+                    raise Refused(f"{path}: an empty shell with no record must be idle"
+                                  f" {RELEASE_IDLE_SECONDS // 60} min before a release; idle {int(idle)} s")
+                if not apply:
+                    return {"path": str(path), "would": True, "removed": False, "sizeMb": 0}
+                scratch_allocator.mark(path, task=task, handle=handle, revision=_rev(str(path), "HEAD"), size=0,
+                                       kind="worktree")
+                record = owner(path)
             if not record:
-                raise Refused(f"{path}: no verified allocation or legacy birth record")
-            task, handle = _worker_identity(allocator)
+                rev, why = _marker_only_rev(path, allocator)
+                if not rev:
+                    raise Refused(f"{path}: no verified allocation or legacy birth record{why}")
+                if apply:
+                    # ADOPT: the tool writes the allocation record its own killed `make` never wrote, then goes on
+                    # through the same hold, terminal and open-file checks as any other release.
+                    scratch_allocator.mark(path, task=task, handle=handle, revision=rev, size=0, kind="clean")
+                    record = owner(path)
+                    if not record:  # a record needs a living pid; a detached shell (systemd, init) has none to write
+                        raise Refused(f"{path}: no verified allocation and no living parent to adopt it; release it"
+                                      " from a terminal")
+                else:  # a dry run writes nothing, not even the record: it stands for one in memory only
+                    story = disk_guard.copy_identity(path)
+                    record = legacy = {"path": str(path), "task": task, "pid": 0, "time": time.time(),
+                                       "kind": "clean", "rev": rev, "ino": story["ino"], "dev": story["dev"],
+                                       "fsid": story["fsid"], "source": "clean_copy marker, no allocation"}
             recorded_task = record["task"]
             local = recorded_task.startswith("local_") and not record.get("handle")
             launches = disk_guard._jsonl(runtime / "worker-launches.jsonl")
@@ -957,11 +1210,19 @@ def release(dest: str, *, main: str = MAIN, apply: bool = False) -> dict:
             from guardian import load_config
 
             cfg = load_config(project).disk if (project / "producer.toml").is_file() else disk_guard.DiskConfig()
+            head = ""
+            if is_worktree:
+                code, out = disk_guard._git(path, "rev-parse", "HEAD")
+                head = out.strip() if code == 0 else ""
+            else:
+                head = str(record.get("rev") or "")
             result = disk_guard.backup_and_remove(
                 candidate, project, runtime, cfg, apply=apply, now=time.time(), settled={recorded_task},
                 cache_root=allocator.suite, allocator=allocator, legacy=legacy,
                 release_pid=os.getppid() if recorded_task == task else None, explicit_release=True,
             )
+            if result.get("kept") == "backup push failed":
+                raise Refused(f"{path}: backup push failed: {_keep_first(project, path, head, is_worktree)}")
             if result.get("kept") or not (result.get("removed") if apply else result.get("would")):
                 raise Refused(f"{path}: {result.get('kept') or result.get('error') or 'release failed'}")
             return result

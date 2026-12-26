@@ -19,8 +19,8 @@ from pathlib import Path
 import pytest
 
 import clean_copy
+import disk_guard
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from _gitenv import clean_git_env
 
 
@@ -225,7 +225,7 @@ def test_make_refuses_an_existing_nonempty_dest(repo, tmp_path):
     assert (dest / "x").read_text() == "keep me"
 
 
-@pytest.mark.parametrize("path", ["/tmp/hr_copy", "/dev/shm/hr_copy", "/tmp"])
+@pytest.mark.parametrize("path", ["/tmp/demo_copy", "/dev/shm/demo_copy", "/tmp"])
 def test_ram_dest_is_refused_without_allow_ram(path):
     assert clean_copy.ram_backed(path)
     with pytest.raises(clean_copy.Refused, match="RAM"):
@@ -355,8 +355,8 @@ def test_cli_make_prints_size_and_time(repo, tmp_path, capsys):
     assert clean_copy.main(["make", str(dest), "--main-repo", str(repo), "--allow-ram"]) == 0
     out = capsys.readouterr().out
     assert "MiB" in out and " s" in out and str(dest) in out
-    assert clean_copy.main(["make", "/dev/shm/hr_never", "--main-repo", str(repo)]) == 2
-    assert not os.path.exists("/dev/shm/hr_never")
+    assert clean_copy.main(["make", "/dev/shm/demo_never", "--main-repo", str(repo)]) == 2
+    assert not os.path.exists("/dev/shm/demo_never")
 
 
 # ------------------------------------------------------------------ reap sweep (machine_clean)
@@ -969,3 +969,118 @@ def test_link_and_make_fall_back_on_another_filesystem(share_tree, monkeypatch, 
         for dst in (worktree, copy):
             for rel in rels:
                 assert (dst / rel).read_bytes() == (fixture_wt / rel).read_bytes()
+
+
+# -------------------------------------------------
+def test_a_destination_inside_a_git_work_tree_is_refused_before_anything_is_written(repo, monkeypatch):
+    """`suite-row-copy/rows-<rev>` is a NAME WITH A SEPARATOR, so `resolve_dest` left it
+    relative to the caller's cwd — inside the shared checkout: a whole copy's worth of untracked paths in `git status`."""
+    monkeypatch.chdir(repo)
+    with pytest.raises(clean_copy.Refused, match="git work tree"):
+        clean_copy.resolve_dest("suite-row-copy/rows-abc")
+    assert not (repo / "suite-row-copy").exists(), "the refusal comes before the first mkdir"
+    with pytest.raises(clean_copy.Refused, match="git work tree"):
+        clean_copy.resolve_dest(str(repo / "rows" / "abc"))
+    with pytest.raises(clean_copy.Refused, match="git work tree"):
+        _make(repo, repo / "copy")
+    assert not (repo / "copy").exists()
+
+
+def test_a_bare_name_still_reaches_the_allocator_root_and_a_path_outside_a_tree_still_passes(repo, tmp_path,
+                                                                                            monkeypatch):
+    from scratch_allocator import ALLOCATION_ROOT, SUITE
+    monkeypatch.chdir(repo)
+    assert clean_copy.resolve_dest("lane7") == str(SUITE / ALLOCATION_ROOT / "lane7")
+    outside = tmp_path / "elsewhere" / "lane"
+    assert clean_copy.resolve_dest(str(outside)) == str(outside)
+    assert clean_copy.resolve_dest("../elsewhere/lane") == "../elsewhere/lane", "a relative path out of the tree"
+
+
+def test_a_stray_copy_already_inside_a_tree_is_still_reachable(repo):
+    """The refusal is against WRITING a new copy into a work tree; a stray copy a lane already made there must stay
+    reachable by `rm`/`release`, which resolve their target through the same funnel (marker = it is a copy)."""
+    stray = repo / "suite-row-copy" / "rows-x"
+    stray.mkdir(parents=True)
+    (stray / clean_copy.MARKER).write_text(json.dumps({"main": str(repo), "rev": _git(repo, "rev-parse", "HEAD")}))
+    assert clean_copy.resolve_dest(str(stray)) == str(stray)
+
+
+@pytest.fixture()
+def alloc(repo, tmp_path, monkeypatch):
+    """A copy budget of its own: `release` runs against `allocator.managed`, never the real suite."""
+    import scratch_allocator
+    temp = tmp_path / "system-tmp"
+    temp.mkdir()
+    allocator = scratch_allocator.Allocator(repo, tmp_path / "suite", (temp,), 2 ** 26)
+    (repo / ".runtime").mkdir(exist_ok=True)
+    monkeypatch.setattr(clean_copy, "_allocator", lambda main: allocator)
+    monkeypatch.setattr(clean_copy, "_worker_identity", lambda _a: ("local_1", ""))
+    monkeypatch.setattr(disk_guard, "_pushed", lambda *_: True)
+    return allocator
+
+
+def _idle(path: Path, seconds: float = None) -> None:
+    """`make` writes the marker last: its mtime is when the copy stopped being written."""
+    idle = getattr(clean_copy, "RELEASE_IDLE_SECONDS", 3600)   # 3600 is the fix's own line: red at HEAD is the refusal
+    seconds = idle + 60 if seconds is None else seconds
+    old = time.time() - seconds
+    os.utime(path / clean_copy.MARKER, (old, old))
+
+
+def _marker_only_copy(repo: Path, allocator) -> Path:
+    """What `make(dest, worker=False)` leaves under the managed root: the tool's own marker, no allocation record,
+    no `.git` — the two copies that `release` answered «no verified allocation»."""
+    path = allocator.managed / "rows-abc1234"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.mkdir()
+    for rel in _git(repo, "ls-files").splitlines():
+        (path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (path / rel).write_bytes((repo / rel).read_bytes())
+    (path / clean_copy.MARKER).write_text(json.dumps({"main": str(repo), "rev": _git(repo, "rev-parse", "HEAD")}))
+    _idle(path)
+    return path
+
+
+def test_release_accepts_a_marker_only_copy_under_the_allocator_root(alloc, repo):
+    path = _marker_only_copy(repo, alloc)
+    row = clean_copy.release(str(path), main=str(repo), apply=False)
+    assert row["would"], row
+    assert row["task"] == "local_1" and path.is_dir()
+    assert not (path / ".runtime" / "worker-allocation.json").exists(), "a dry run writes nothing, not even a record"
+
+
+def test_release_removes_that_copy_when_applied(alloc, repo):
+    path = _marker_only_copy(repo, alloc)
+    row = clean_copy.release(str(path), main=str(repo), apply=True)
+    assert row["removed"], row
+    assert not path.exists()
+
+
+def test_release_refuses_a_marker_copy_written_a_moment_ago(alloc, repo):
+    """No allocation record means no process to ask, so the one hour of quiet stands for the missing owner."""
+    path = _marker_only_copy(repo, alloc)
+    _idle(path, seconds=5)
+    with pytest.raises(clean_copy.Refused, match="idle"):
+        clean_copy.release(str(path), main=str(repo), apply=False)
+    assert path.is_dir()
+
+
+def test_release_still_refuses_a_plain_folder_and_a_nested_copy(alloc, repo, tmp_path):
+    plain = alloc.managed / "plain"
+    plain.mkdir(parents=True)
+    with pytest.raises(clean_copy.Refused, match="no verified allocation"):
+        clean_copy.release(str(plain), main=str(repo), apply=False)
+    deep = alloc.managed / "made" / "deeper"
+    deep.mkdir(parents=True)
+    (deep / clean_copy.MARKER).write_text(json.dumps({"main": str(repo), "rev": _git(repo, "rev-parse", "HEAD")}))
+    _idle(deep)
+    with pytest.raises(clean_copy.Refused, match="no verified allocation"):
+        clean_copy.release(str(deep), main=str(repo), apply=False)
+    stranger = alloc.managed / "stranger"
+    stranger.mkdir(parents=True)
+    (stranger / clean_copy.MARKER).write_text(json.dumps({"main": str(tmp_path / "no-such-project"), "rev": "0" * 40}))
+    _idle(stranger)
+    with pytest.raises(clean_copy.Refused, match="no verified allocation"):
+        clean_copy.release(str(stranger), main=str(repo), apply=False)
+    for path in (plain, deep, stranger):
+        assert path.is_dir()

@@ -115,3 +115,52 @@ def test_a_same_length_edit_makes_the_index_stale(tmp_path, monkeypatch, capsys)
     assert len(page.read_text(encoding="utf-8")) == len("# Decision\n\nVerdict: ship the animation now.\n")
     assert MODULE.command_fresh(None) == 1
     assert "1 changed" in capsys.readouterr().out
+
+
+# --- `find` answers with the ruling itself -------------------------------------------------------------------------
+def _registers(tmp_path, monkeypatch):
+    files = {
+        "work/agents/registers/OPEN.md":
+            "# OPEN\n- §3 · closed 2026-01-30 · No newsletter. Feeds: plain RSS\n"
+            "## §12 — The render farm is never for drafts (owner) · archived → [x](y)\n"
+            "## §46 — The render farm is for the trailer only; no draft uses it\n"
+            "§46 am.1 (owner): a long body line about something else\n",
+        "work/archive/2026-02/OPEN_2026-02.md": "## §12 — The render farm is never for drafts (owner)\nthe text\n",
+        "work/archive/2026-01/WORKLOG_2026-01.md": "- 2026-01-31 owner: never delete anything\n",
+        "work/БРИФ.md": "- 2026-01-30: сначала каталог, оплата позже\n",
+    }
+    for rel, text in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(MODULE, "ROOT", tmp_path)
+    monkeypatch.setattr(MODULE, "INDEX_PATH", tmp_path / ".runtime" / "context_index.json")
+
+
+def test_find_prints_the_ruling_even_without_an_index(tmp_path, monkeypatch, capsys):
+    _registers(tmp_path, monkeypatch)
+    assert MODULE.main(["find", "no", "newsletter"]) == 0
+    out = capsys.readouterr().out
+    assert "work/agents/registers/OPEN.md:2 · - §3" in out
+    assert "context_index.py build" in out
+
+
+def test_find_puts_the_newest_ruling_first_and_a_stub_with_its_archive_once(tmp_path, monkeypatch, capsys):
+    _registers(tmp_path, monkeypatch)
+    MODULE.main(["find", "may", "a", "draft", "use", "render", "farm"])
+    rows = [line.strip() for line in capsys.readouterr().out.splitlines() if "§" in line]
+    assert rows[0].startswith("work/agents/registers/OPEN.md:4 · ## §46")
+    assert sum("§12" in row for row in rows) == 1
+
+
+def test_find_reads_the_archive_and_the_brief(tmp_path, monkeypatch, capsys):
+    _registers(tmp_path, monkeypatch)
+    MODULE.main(["find", "never", "delete"])
+    assert "WORKLOG_2026-01.md:1" in capsys.readouterr().out
+    MODULE.main(["find", "каталог", "оплата"])
+    assert "work/БРИФ.md:1" in capsys.readouterr().out
+
+
+def test_a_single_shared_word_of_a_long_question_is_no_ruling(tmp_path, monkeypatch):
+    _registers(tmp_path, monkeypatch)
+    assert MODULE.find_rulings(["newsletter", "weather", "moon", "sailing"]) == []

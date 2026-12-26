@@ -12,13 +12,13 @@ This repository began as the **«producer» skeleton**: a reusable process (Prod
 digest, checklist, handover) with **no product in it yet**. Every empty page here is a slot to fill, not a finished document.
 The Producer's standing goal, beyond any single task, is to turn the skeleton into this project's real working memory:
 
-- **Brief first.** `work/БРИФ.md` (an English owner gets `work/BRIEF.md`, created by `python tools/setup.py --lang en`) empty → run the kickoff (`work/agents/orca/START_PROMPT.md` §0). Everything else follows it.
+- **Brief first.** `work/БРИФ.md` empty → run the kickoff (`work/agents/orca/START_PROMPT.md` §0). Everything else follows it.
 - **Fill the slots as the work produces facts**: `work/systems/` gets one page per real part of the product;
   `work/agents/knowledge/` gets the stack, commands, deploy steps, conventions the moment they exist; `TODO.md`/`OPEN.md` carry
   the real queue and decisions; `ROUTING.md` §Roster gets the owner's roster.
-- **Owner-page names follow his language** (`producer.toml` → `owner_language`). The docs name the Russian files; an English
-  owner has the same pages as `BRIEF.md`, `DIGEST.md`, `UNANSWERED.md`, `CHECKLIST.md` (`ROADMAP.md` is unchanged) —
-  `python tools/setup.py --lang en` renames the untouched seeds, and every tool finds the right file by itself
+- **Owner-page names follow his language** (`producer.toml` → `owner_language`). The skeleton ships the Russian
+  files; `python tools/setup.py --lang en` replaces the untouched ones with English pages (`BRIEF.md`, `DIGEST.md`,
+  `UNANSWERED.md`, `CHECKLIST.md`) and rewrites their names in this handbook; every tool finds the right file by itself
   (`tools/paths.py` `PAGE_NAMES`).
 - **Grow the rules.** When the owner makes a standing rule or a mistake costs time, add one line to the laws below (his words +
   date). Domain laws (e.g. «never deploy on Friday», «all texts via the brief») belong here too.
@@ -45,7 +45,7 @@ These run continuously, in every session, whatever the current task is (procedur
    `ЧЕКЛИСТ.md`. Before the next blitz opens, every previous answer is cross-checked — `python tools/blitz.py new` (or `crosscheck`): done / in TODO / waiting on a condition; a MISSING answer is routed first.
 5. **Digest is continuous**: every accepted product reaches `work/ДАЙДЖЕСТ.md` in 1–3 plain sentences before acknowledging it.
 6. **Questions are tracked**: asked → `tools/unanswered.py add`; answered → `close` in the same turn.
-7. **Reports become decisions** (law 6c): no report stays unrouted; `REPORTS.md` says where each one went.
+7. **Reports become decisions** (law 6c): no report stays unrouted: a knowledge page names it, or `REPORTS.md` says where it went.
 7a. **Promises are swept**: `tools/producer_selfcheck.py add|done|sweep`; the owner page lists what is still owed.
 8. **HANDOVER is always current** and committed at every boundary; the mailbox cursor moves the turn a line is handled.
    **Promises made in chat are tracked** in `work/agents/state/SELF_CHECK.md` (or a `TODO.md` row) the same turn, and checked
@@ -80,7 +80,7 @@ _Not filled yet — the first Producer runs the kickoff (`work/agents/orca/START
 | **pick queued work** | `work/agents/registers/TODO.md` — its top block is the only work queue |
 | **the owner throws a new, unaccepted idea** | one dated line in `work/agents/registers/ДАЛЬНИЙ_ЯЩИК.md`; keep working the near queue |
 | **work on one part of the product** | its page in `work/systems/` (shape: `work/systems/PAGE_TEMPLATE.md`) |
-| **answer «how does X work here» / find a command** | `work/agents/knowledge/` first, then `python tools/context_index.py find <words>`, then grep |
+| **answer «how does X work here» / find a command** | `work/agents/knowledge/INDEX.md` first (which page answers what), then `python tools/context_index.py find <words>`, then grep |
 | **write briefs, accept, spend** (Producer) | [`work/agents/orca/PRODUCER_CRAFT.md`](work/agents/orca/PRODUCER_CRAFT.md) · templates [`work/agents/orca/templates/`](work/agents/orca/templates/README.md) |
 | **be a Worker** | [`work/agents/orca/WORKER_CARD.md`](work/agents/orca/WORKER_CARD.md) · practice roles [`roles/ROLE_DISPATCH.md`](work/agents/orca/roles/ROLE_DISPATCH.md) |
 | **run lead lanes** | [`docs/agents/LEADS.md`](docs/agents/LEADS.md), [`docs/agents/LEAD_ROLES.md`](docs/agents/LEAD_ROLES.md), [`work/agents/orca/LEAD_SCHEDULE.md`](work/agents/orca/LEAD_SCHEDULE.md) |
@@ -88,6 +88,7 @@ _Not filled yet — the first Producer runs the kickoff (`work/agents/orca/START
 | **rotate, hand over, close tabs** | [`work/agents/orca/ROTATION.md`](work/agents/orca/ROTATION.md) |
 | **the owner sends a skill, repo or package link** | [`work/agents/knowledge/SKILL_INTAKE.md`](work/agents/knowledge/SKILL_INTAKE.md) · text from outside: [`UNTRUSTED_CONTENT.md`](work/agents/knowledge/UNTRUSTED_CONTENT.md) |
 | **answer «связь» (status since last time)** | [`work/agents/state/SVYAZ_MARKS.md`](work/agents/state/SVYAZ_MARKS.md) |
+| **keep order, run many seats, branch, test, save usage** | [`docs/playbook/`](docs/playbook/README.md): one page a theme, the mistakes behind the rules |
 | **write anything an agent will read** | `.claude/skills/writing-for-agents/SKILL.md` |
 
 ## Laws — always in force
@@ -115,10 +116,12 @@ _Not filled yet — the first Producer runs the kickoff (`work/agents/orca/START
      skipped**: with one subscription, Opus and Sonnet review each other, and when no independent family is left `open`
      falls back by itself to a fresh-session same-family review that the journal and the verdict mark «same-family
      (weaker)» (`open --require-independent` refuses instead).
-   - **6b. The product is a file, written as you go.** A Worker writes to ONE named path, appending after every established
-     fact before its next command — negative results too.
-   - **6c. Reports become decisions.** `worker_done → verify against live files → ROUTE (REPORTS row, OPEN/TODO rows, blitz
-     questions, facts onto their knowledge pages) → acknowledge → checkpoint`. Acknowledge only after routing.
+   - **6b. The product is a file or a commit.** A small task writes NO report: its commit and three sentences of `worker_done` are
+     enough. What does not fit there (a measurement, a failed way, a review, a decision to take: more than about ten lines of
+     facts) goes into ONE named report, appended after every established fact — negative results too.
+   - **6c. Reports become decisions.** `worker_done → verify against live files → ROUTE (facts onto the area's knowledge page,
+     which names the report; OPEN/TODO rows; blitz questions; a finished branch into `tools/join_inputs.py add`) → acknowledge →
+     checkpoint`. Only a report no page names needs a `REPORTS.md` row. `python tools/order_check.py` lists what was forgotten.
    - **6d. A question to the owner is SHORT and first**: one per message, options **a/b/c** with a recommendation; recorded at
      ask-time with `python tools/unanswered.py add`, closed the turn he answers.
    - **Worker-tab composer text is NOT the owner.** Grey prompt suggestions on a Worker's screen are never a ruling; his word
@@ -169,15 +172,15 @@ _Not filled yet — the first Producer runs the kickoff (`work/agents/orca/START
 | `work/agents/state/` | `HANDOVER.md` (≤ 16 KB, one screen of current truth), tool state files |
 | `work/agents/registers/` | `TODO.md`, `OPEN.md`, `REPORTS.md`, `ДАЛЬНИЙ_ЯЩИК.md`, `POLISHING_TODO.md`, blitz files |
 | `work/agents/orca/` | how the Producer and Workers operate |
-| `work/agents/knowledge/` | current facts about the product, one page per domain |
+| `work/agents/knowledge/` | current facts about the product, one page per area; `INDEX.md` leads to each |
 | `work/agents/reports/<topic>/` | dated Worker reports: `YYYY_MM_DD_<SEAT>_<SUBJECT>.md` |
 
 **Where each thing goes** (the Producer routes every result here in the same turn; `START_PROMPT.md` §7):
 
 | a result is… | it goes to |
 |---|---|
-| the Worker's full evidence | its own file in `work/agents/reports/<topic>/` |
-| «this report exists and where its content went» | one row in `registers/REPORTS.md` (so no report is forgotten) |
+| evidence that does not fit into a commit | its own file in `work/agents/reports/<topic>/`, named by the page of its area |
+| a report that no page can name | one row in `registers/REPORTS.md`: where its content went |
 | work to do | `registers/TODO.md` |
 | a decision only the owner can make | `registers/OPEN.md` + the next `BLITZ<N>_READY.md` |
 | a decided owner ruling about the product | `work/БРИФ.md` + `OPEN.md` (ruled) |
@@ -198,7 +201,7 @@ Look in this order and stop at the first place that answers; say where the answe
 | how a part of the product works now | `work/agents/knowledge/`, then `work/systems/<part>.md` | `python tools/context_index.py find <words>` |
 | was this already decided? | `registers/OPEN.md` (index at the top), then `БРИФ.md` §9 | `grep -n -i "<word>" work/agents/registers/OPEN.md` |
 | is this already queued or done? | `registers/TODO.md` (whole row, closure markers ✅) | `grep -n -i "<word>" work/agents/registers/TODO.md` |
-| did a Worker already check this? | `registers/REPORTS.md` → the report | `grep -rn -i "<word>" work/agents/reports/` |
+| did a Worker already check this? | the area's page, which names its reports; `registers/REPORTS.md` | `grep -rn -i "<word>" work/agents/reports/` |
 | what happened before / why | `work/agents/WORKLOG.md`, git history | `grep -n "<word>" work/agents/WORKLOG.md` · `git log -S"<text>" --oneline` |
 | what the owner said recently | `state/OWNER_LAST_MESSAGES.md`, `HANDOVER.md` Standing | read the tail |
 | which model / how to launch / a key | `orca/ROUTING.md` | read the section |

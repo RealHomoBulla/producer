@@ -127,6 +127,66 @@ CHECKLIST_PAGE = owner_page("checklist")
 BRIEF_PAGE = owner_page("brief")
 
 
+SPACE_DEFAULT = "owner"
+SPACE_ENV = "PRODUCER_SPACE"
+SPACE_FILE = RUNTIME / "space"
+SPACE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,23}")
+
+
+def _toml_space() -> str:
+    try:
+        return str(_section("project").get("space") or "")
+    except Exception:  # noqa: BLE001 - a broken producer.toml must not crash a path lookup
+        return ""
+
+
+def active_space() -> str:
+    """`owner`, or the name of a second space given by the switch; anything path-like reads as owner."""
+    raw = os.environ.get(SPACE_ENV, "").strip()
+    if not raw:
+        try:
+            raw = SPACE_FILE.read_text(encoding="utf-8").strip()
+        except OSError:
+            raw = ""
+    if not raw:
+        raw = _toml_space().strip()
+    name = raw.lower()
+    if not SPACE_NAME.fullmatch(name) or name == SPACE_DEFAULT:
+        return SPACE_DEFAULT
+    return name
+
+
+def space_root() -> Path | None:
+    """`work/<space>` for a second space, None for the owner's own (nothing moves)."""
+    space = active_space()
+    return None if space == SPACE_DEFAULT else WORK / space
+
+
+def _space_path(owner_path: Path, name: str) -> Path:
+    root = space_root()
+    return owner_path if root is None else root / name
+
+
+def todo_register() -> Path:
+    return _space_path(AGENT_REGISTERS / "TODO.md", "TODO.md")
+
+
+def open_register() -> Path:
+    return _space_path(AGENT_REGISTERS / "OPEN.md", "OPEN.md")
+
+
+def worker_queue() -> Path:
+    return _space_path(AGENT_REGISTERS / "WORKER_QUEUE.jsonl", "WORKER_QUEUE.jsonl")
+
+
+def unanswered_state() -> Path:
+    return _space_path(UNANSWERED_STATE, "UNANSWERED_STATE.json")
+
+
+def unanswered_page() -> Path:
+    return _space_path(UNANSWERED_PAGE, "UNANSWERED.md")
+
+
 def owner_tzinfo():
     r"""(tzinfo, warning) for `[project] timezone`."""
     name = timezone_name().strip()

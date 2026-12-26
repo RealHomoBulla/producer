@@ -198,6 +198,9 @@ def main(argv=None, log=None, runtime=None) -> int:
         if body:
             print(f"       {body}")
         if row.get("type") == "worker_done":
+            mismatch = brief_points.product_mismatch(row.get("message") or row, queue, paths.PROJECT)
+            if mismatch:
+                print(f"       {mismatch}")
             verdict = brief_points.row_verdict(row.get("message") or row, queue, paths.PROJECT)
             if verdict:
                 print(f"       {verdict}")

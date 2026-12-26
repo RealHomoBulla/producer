@@ -29,6 +29,8 @@ Usage
     python tools/context_index.py section <path> <n>    # the exact read command for a section
     python tools/context_index.py stats                 # what the index costs and what it saves
     python tools/context_index.py fresh                 # is the index stale? (exit 1 if it is)
+
+`find` prints matching lines of OPEN.md, WORKLOG.md and the brief (archive included) above the documents, index or not.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from dataclasses import asdict, dataclass, field
@@ -298,11 +301,81 @@ def _best_sections(document: dict[str, Any], terms: list[str], limit: int = 2) -
     return [section for _hits, section in ranked[:limit]]
 
 
+# Where a decision is written down. `find` looks here first and prints the lines themselves: the document ranking
+# scores titles and headings, and a ruling is one line inside a register.
+RULING_FILES: tuple[str, ...] = ("work/agents/registers/OPEN.md", "work/agents/WORKLOG.md")
+RULING_ARCHIVES: tuple[str, ...] = ("OPEN_*.md", "WORKLOG_*.md")
+RULING_ROWS = 8
+RULING_HEAD = re.compile(r"^(?:#+ |\*\*|- )?§(\d+)\b")
+STOP_WORDS: frozenset[str] = frozenset(
+    "a an and are as at be by can do does for from how i in is it may my no not of on or the to use we what when where "
+    "which who why with в во и или как на не ли мы по с что это я".split())
+
+
+def _ruling_sources() -> list[Path]:
+    files = [ROOT / name for name in RULING_FILES]
+    archive = ROOT / "work" / "archive"
+    files += [path for pattern in RULING_ARCHIVES for path in sorted(archive.rglob(pattern))]
+    files += [ROOT / "work" / name for name in ("БРИФ.md", "BRIEF.md")]
+    return [path for path in files if path.is_file()]
+
+
+def find_rulings(terms: list[str], limit: int = RULING_ROWS) -> list[str]:
+    """Register lines that answer the query, best first.
+
+    A rare word weighs more than a common one, a section heading more than a body line, a high § number more than a
+    low one (the newest ruling wins). A line must hold at least half of the query's words: one shared word is no ruling.
+    """
+    wanted = [term for term in dict.fromkeys(terms) if term not in STOP_WORDS]
+    if not wanted:
+        return []
+    lines: list[tuple[str, int, str]] = []
+    for file in _ruling_sources():
+        rel = file.relative_to(ROOT).as_posix()
+        for number, line in enumerate(file.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if line.strip() and not line.startswith("<!--"):
+                lines.append((rel, number, line))
+    starts = [re.compile(r"(?<!\w)" + re.escape(term[:-1] if len(term) > 4 and term.endswith("s") else term))
+              for term in wanted]
+    held = [[bool(rx.search(line.lower())) for rx in starts] for _rel, _number, line in lines]
+    weight = [math.log(1 + len(lines) / (1 + sum(row[k] for row in held))) for k in range(len(wanted))]
+    numbers = [int(m.group(1)) if (m := RULING_HEAD.match(line)) else 0 for _rel, _number, line in lines]
+    newest = max(numbers, default=0) or 1
+    scored = []
+    for (rel, number, line), row, section in zip(lines, held, numbers):
+        if sum(row) * 2 < len(wanted):
+            continue
+        score = sum(w for w, hit in zip(weight, row) if hit) * (1.25 if line.startswith("#") else 1.0)
+        score *= 1 + 0.6 * section / newest
+        score /= 1 + math.log10(max(len(line), 200) / 200)
+        scored.append((-score, "/archive/" in rel, rel, number, line, section if line.startswith("#") else 0))
+    scored.sort()
+    out: list[str] = []
+    seen: set[int] = set()
+    for _score, _cold, rel, number, line, section in scored:
+        if section and section in seen:
+            continue                                    # the stub in OPEN and its archived heading are one ruling
+        seen.add(section)
+        out.append(f"{rel}:{number} · {line.strip()[:200]}")
+        if len(out) >= limit:
+            break
+    return out
+
+
 def command_find(args: argparse.Namespace) -> int:
-    index = load_index()
     terms = _terms(" ".join(args.query))
     if not terms:
         raise SystemExit("give me something to look for")
+    rulings = [] if args.json else find_rulings(terms)
+    if rulings:
+        print("rulings and decisions (register lines; the newest number wins, read the line before you act)\n")
+        for row in rulings:
+            print(f"  {row}")
+        print()
+        if not INDEX_PATH.is_file():
+            print("no document index in this tree: `python tools/context_index.py build` adds the pages")
+            return 0
+    index = load_index()
     scored = [
         (score, document)
         for document in index["documents"]
@@ -312,6 +385,8 @@ def command_find(args: argparse.Namespace) -> int:
     hits = scored[: args.limit]
     if args.json:
         print(json.dumps([document for _score_value, document in hits], ensure_ascii=False, indent=1))
+        return 0
+    if not hits and rulings:
         return 0
     if not hits:
         print("nothing matched. Try fewer words, or --all to include archive/backups.")

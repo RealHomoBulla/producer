@@ -119,3 +119,12 @@ def test_a_row_closed_before_the_field_existed_still_reads_as_plain_stale(regist
     page = unanswered.PAGE.read_text(encoding="utf-8")
     assert "| no longer relevant |" in page
     assert "inferred" not in page
+
+
+def test_a_one_letter_blitz_answer_counts_as_his_words():
+    """A one-letter answer («А») is a quote too."""
+    import unanswered as u
+    assert u.quotes_him("Owner said «А» in BLITZ3 Q1")
+    assert u.quotes_him('he wrote "b"')
+    assert not u.quotes_him("Owner said «я»")
+    assert not u.quotes_him("no quote at all")

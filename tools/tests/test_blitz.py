@@ -167,3 +167,12 @@ def test_status_on_an_empty_folder_says_how_to_start(tmp_path, capsys):
     folder.mkdir()
     assert _run(folder, "status") == 0
     assert "blitz.py new" in capsys.readouterr().out
+
+
+def test_a_pending_placeholder_answer_counts_as_unanswered(tmp_path):
+    """«Answer: _(pending)_» flagged MISSING and blocked the next blitz."""
+    path = tmp_path / "BLITZ9_ACTIVE.md"
+    path.write_text("## Q1 — asked 10:00Z (Server, U1)\nAnswer: _(pending)_\n\n## Q2 — asked 10:01Z (X, U2)\nAnswer (10:02Z): «а»\n",
+                    encoding="utf-8")
+    questions = blitz.parse_questions(path, 9)
+    assert [q.answer for q in questions] == ["", "а"]

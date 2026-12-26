@@ -7,6 +7,7 @@
 name = "producer"
 timezone = "UTC"                 # an IANA name (Europe/Berlin) or an offset (UTC+02:00); setup.py fills the OS value
 owner_language = "ru"
+# space = "<name>"               # a second person's registers live in work/<name>/ (GUARDIAN.md §7f); unset = work/
 
 [paths]
 # Where the owner's model keys live. OUTSIDE the repository on purpose.
@@ -29,6 +30,8 @@ product_globs = []
 interval_seconds = 60          # >= 5; a running Guardian reloads this file when it changes
 idle_nudge_minutes = 10        # Producer screen unchanged this long while autonomy ON -> nudge
 worker_idle_minutes = 15       # a Worker screen unchanged this long -> tell the Producer
+rotate_on_clock = false        # true = change seats at fixed clock times (every seat_max_hours from midnight)
+ghost_seats_close = true       # close a reopened `claude --resume` tab that no task owns
 seat_max_hours = 3             # Producer seat age -> type ROTATE NOW (a successor starts only after HANDOVER is committed)
 producer_title = "Producer"
 # Used ONLY when no [[producer_routes]] exist (single-command setups). Routes below win.

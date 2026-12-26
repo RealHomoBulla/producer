@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -73,6 +74,13 @@ SPECIAL_FILE = "cannot read the copy's changes (a pipe, socket or device no back
 NESTED_REPO = "a nested repository in its dirt (its own objects are not in the backup)"
 BUILD_OVER_CAP = "build output over the backup cap"
 MASS_VANISH_MIN = 3                         # owner terminals tracked before a one-pass mass vanish is a backstop
+LOCAL_IDLE_SECONDS = 2 * 3600.0
+LOCAL_OWNER_RE = re.compile(r"local_(\d+)")
+# What a dead local_<pid> copy may still hold untracked or ignored: dependencies and caches, nothing else.
+LOCAL_DISPOSABLE = frozenset({"node_modules", "__pycache__", ".cache", ".vite", ".vite-temp", ".vitest-cache",
+                              ".pytest_cache", ".ruff_cache", ".mypy_cache", ".turbo"})
+PATCH_CAP_BYTES = 200 << 20                 # a patch bigger than this is never built in memory: the copy stays
+ITA_NAME = "intent_to_add.nul"              # in a backup: `git add -N` paths, which no cached diff carries
 
 
 def _real(path: str | Path) -> str:
@@ -97,7 +105,8 @@ class DiskConfig:
     owner_pass: bool = True
     owner_grace_hours: float = 2.0          # terminal this long without the Producer's cursor = not needed either
     backup_keep_days: float = 14.0          # dirt backups older than this are pruned
-    backup_root: str = BACKUP_ROOT
+    # Resolve alongside CACHE_ROOT when a test redirects the reaper to a temporary tree.
+    backup_root: str = field(default_factory=lambda: BACKUP_ROOT)
     lane_warn_below_gb: float = 0.0         # free-space alarm for the drive of the Orca lanes; 0 = off
 
 
@@ -144,6 +153,16 @@ def _git(path: Path, *args: str, timeout: float = 60) -> tuple[int, str]:
     return done.returncode, done.stdout
 
 
+MAIN_BRANCHES = ("main", "master")  # neither is ever deleted, whichever of them this project lives on
+
+
+def main_branch(repo: Path, where: str = "refs/heads", git: Callable[..., tuple[int, str]] | None = None) -> str:
+    """The first of MAIN_BRANCHES under ``where`` (the local heads, or an origin); "" when there is none."""
+    code, out = _git_call(git, repo, ["for-each-ref", "--format=%(refname)", *(f"{where}/{name}" for name in MAIN_BRANCHES)])
+    there = out.split() if code == 0 else []
+    return next((name for name in MAIN_BRANCHES if f"{where}/{name}" in there), "")
+
+
 def dir_size(path: Path) -> int:
     """Disk use of a tree; symlinks are counted as links, never followed."""
     total = 0
@@ -185,6 +204,32 @@ def _session_service(base: Path, argv: list[str]) -> bool:
     group = f"0::/user.slice/user-{uid}.slice/user@{uid}.service{unit}"
     try:
         return group in (base / "cgroup").read_text().splitlines()
+    except OSError:
+        return False
+
+
+_STEAM_SCOPE = re.compile(r"/app\.slice/app-steam-app[0-9]+-[0-9]+\.scope")
+_GAMESCOPE_ARGV0 = ("gamescope", "/usr/bin/gamescope")
+
+
+def _steam_gamescope(base: Path, argv: list[str]) -> bool:
+    if not argv or argv[0] not in _GAMESCOPE_ARGV0:
+        return False
+    uid = os.geteuid()
+    prefix = f"0::/user.slice/user-{uid}.slice/user@{uid}.service"
+    try:
+        group = os.fsdecode((base / "cgroup").read_bytes()).removesuffix("\n")
+        if not group.startswith(prefix) or not _STEAM_SCOPE.fullmatch(group[len(prefix):]):
+            return False
+        if (base / "comm").read_bytes() not in (b"gamescope\n", b"gamescope-wl\n"):
+            return False
+    except OSError:
+        return False
+    try:
+        return os.readlink(base / "exe") == "/usr/bin/gamescope"
+    except PermissionError:
+        # A non-dumpable compositor can deny exe along with fd and cwd.
+        return True
     except OSError:
         return False
 
@@ -249,6 +294,74 @@ def _process_group(base: Path) -> int | None:
         return None
 
 
+def _mounts(table: Path) -> list[tuple[str, str, str, str]] | None:
+    """(mount id, device, subtree of that filesystem, mount point) rows of a mountinfo file; None when unreadable."""
+    def plain(field: str) -> str:
+        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+    try:
+        rows = [line.split(" ") for line in table.read_text(errors="surrogateescape").splitlines()]
+        return [(f[0], f[2], plain(f[3]).removesuffix("//deleted"), plain(f[4])) for f in rows]
+    except (OSError, IndexError):
+        return None
+
+
+def _within(path: str, tree: str) -> bool:
+    return path == tree or path.startswith(tree.rstrip("/") + "/")
+
+
+def _sandbox_mounts(proc: str, pid: str, host: list) -> set[tuple[str, str]] | None:
+    host_ids = {row[0] for row in host}
+    rows = _mounts(Path(proc) / pid / "mountinfo")
+    if rows is None or host_ids & {row[0] for row in rows}:
+        return None
+    mounts = {(row[1], row[2]) for row in rows}
+    bwrap, seen, current = False, set(), int(pid)
+    while current not in seen:
+        seen.add(current)
+        try:
+            status = (Path(proc) / str(current) / "status").read_text()
+            current = int(next(line.split()[1] for line in status.splitlines() if line.startswith("PPid:")))
+            if current <= 1:
+                break
+            parent = Path(proc) / str(current)
+            argv0 = (parent / "cmdline").read_bytes().split(b"\0", 1)[0]
+            bwrap |= parent.stat().st_uid == os.geteuid() and os.path.basename(os.fsdecode(argv0)) == "bwrap"
+        except (OSError, ValueError, StopIteration, IndexError):
+            return None
+        rows = _mounts(parent / "mountinfo")
+        if rows is None:
+            return None
+        if host_ids & {row[0] for row in rows}:
+            break  # outside the sandbox: its own descriptors are judged in their own turn
+        mounts |= {(row[1], row[2]) for row in rows}
+    return mounts if bwrap and mounts else None
+
+
+def _reachable(root: str, host: list, mounts: set[tuple[str, str]]) -> bool:
+    """Does a sandbox mount show any of ``root``, or of a filesystem the host has mounted below it?"""
+    over, places = None, []
+    for _ident, device, subtree, point in host:
+        if _within(root, point) and (over is None or len(point) >= len(over[2])):
+            over = (device, subtree, point)
+        elif _within(point, root):
+            places.append((device, subtree))
+    if over is None:
+        return True
+    places.append((over[0], os.path.normpath(os.path.join(over[1], os.path.relpath(root, over[2])))))
+    return any(device == bound and (_within(path, tree) or _within(tree, path))
+               for device, path in places for bound, tree in mounts)
+
+
+def _exited(base: Path) -> bool:
+    try:
+        states = [(task / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()[0]
+                  for task in (base / "task").iterdir()]
+    except (OSError, IndexError):
+        return False
+    return bool(states) and all(state in ("Z", "X") for state in states)
+
+
 def busy_paths(roots: list[Path], proc: str = "/proc", *, strict: bool = False,
                ignore_argv: set[int] = frozenset()) -> dict[str, int]:
     """Map each held root to the referencing PID, or -1 if the process table is unreadable."""
@@ -277,7 +390,10 @@ def busy_paths(roots: list[Path], proc: str = "/proc", *, strict: bool = False,
             return exc.errno not in (errno.ENOENT, errno.ESRCH)
 
         try:
-            argv = [os.fsdecode(arg) for arg in (base / "cmdline").read_bytes().split(b"\0") if arg]
+            # An empty argv[0] must not promote a later argument to the process name.
+            raw = (base / "cmdline").read_bytes()
+            if raw:
+                argv = [os.fsdecode(arg) for arg in raw.removesuffix(b"\0").split(b"\0")]
         except OSError as exc:
             denied |= failed(exc)
         # An explicit release names the target in its own argv. Its actual
@@ -330,8 +446,15 @@ def busy_paths(roots: list[Path], proc: str = "/proc", *, strict: bool = False,
                     targets.extend(parts[5].rstrip() for line in maps if len(parts := line.split(maxsplit=5)) == 6)
             except OSError as exc:
                 denied |= failed(exc)
-        if strict and same_user and denied and not _session_service(base, argv) and not _sealed_flatpak(base, argv):
-            return dict.fromkeys(prefixes.values(), int(pid))
+        if (strict and same_user and denied and not _session_service(base, argv) and not _sealed_flatpak(base, argv)
+                and not _steam_gamescope(base, argv) and not _exited(base)):
+            host = _mounts(Path(proc) / "self" / "mountinfo")
+            mounts = _sandbox_mounts(proc, pid, host) if host else None
+            if mounts is None:
+                return dict.fromkeys(prefixes.values(), int(pid))
+            for real, original in prefixes.items():
+                if _reachable(real, host, mounts):
+                    held.setdefault(original, int(pid))
         for target in targets:
             target = target.removesuffix(" (deleted)")
             if not target.startswith("/"):
@@ -408,6 +531,75 @@ def _pushed(path: Path, rev: str = "HEAD") -> bool:
     return code == 0 and any(l.strip() and "->" not in l for l in out.splitlines())
 
 
+def kept_ref(project: Path, sha: str) -> str:
+    """A branch, tag, remote-tracking or backup ref of the project whose history holds ``sha``; "" when none does."""
+    if not sha:
+        return ""
+    code, out = _git(project, "for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads", "refs/tags",
+                     "refs/remotes", "refs/backup")
+    return out.splitlines()[0].strip() if code == 0 and out.strip() else ""
+
+
+def _archive_dir(project: Path) -> Path | None:
+    """`[paths] archive_dir` of THAT project, or None when it is unset/inside `.runtime` (already walked)."""
+    raw = ""
+    try:
+        import tomllib
+        with (Path(project) / "producer.toml").open("rb") as handle:
+            raw = str(((tomllib.load(handle).get("paths") or {}).get("archive_dir")) or "")
+    except (OSError, ValueError, ImportError):
+        raw = ""
+    if not raw:
+        return None
+    path = Path(os.path.expanduser(raw))
+    return path if path.is_absolute() else Path(project) / path
+
+
+def _bundles(project: Path) -> list[Path]:
+    found: list[Path] = []
+    roots = [Path(project) / ".runtime"]
+    custom = _archive_dir(project)
+    if custom is not None:
+        roots.append(custom)
+    for root in roots:
+        if not root.is_dir() or root.is_symlink():
+            continue
+        for folder, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [name for name in dirs if not (Path(folder) / name).is_symlink()]
+            for name in files:
+                path = Path(folder) / name
+                if name.endswith(".bundle") and path.is_file() and not path.is_symlink() and path not in found:
+                    found.append(path)
+    return found
+
+
+def kept_bundle(project: Path, sha: str) -> str:
+    """A bundle file under the project that keeps ``sha``; "" when none does."""
+    if not sha:
+        return ""
+    for bundle in _bundles(project):
+        code, out = _git(project, "bundle", "list-heads", str(bundle), timeout=120)
+        if code != 0:
+            continue
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            tip = parts[0]
+            if tip == sha or _git(project, "merge-base", "--is-ancestor", sha, tip)[0] == 0:
+                return str(bundle)
+    return ""
+
+
+def kept_in_project(project: Path, sha: str) -> str:
+    """What keeps ``sha`` after a copy goes: its project ref or its bundle, or "" when nothing does."""
+    ref = kept_ref(project, sha)
+    if ref:
+        return f"ref {ref}"
+    bundle = kept_bundle(project, sha)
+    return f"bundle {bundle}" if bundle else ""
+
+
 ALLOCATED_KEPT = "allocation record: the owner pass or `release` judges it"
 LOCKED_KEPT = "locked with git worktree lock"
 
@@ -432,10 +624,14 @@ def locked_worktrees(project: Path) -> set[str]:
 
 
 def allocator_locked(path: Path, locks: dict[str, str], allocator) -> bool:
+    """The lock is the allocator's own: its exact reason, in its managed folder, on a tree with its record.
+
+    ``new_path`` compares names, so a path spelled through a linked home folder (CACHE_ROOT here, or a typed
+    `~/.cache/...`) was "not managed" and the allocator's own lock read as somebody's hold."""
     from scratch_allocator import WORKTREE_LOCK, owner
 
-    return (locks.get(_real(path)) == WORKTREE_LOCK and allocator.new_path(path)
-            and owner(path).get("kind") == "worktree")
+    return (locks.get(_real(path)) == WORKTREE_LOCK and allocator.permits(path)  # a linked leaf is another tree
+            and allocator.new_path(Path(_real(path))) and owner(path).get("kind") == "worktree")
 
 
 
@@ -1182,6 +1378,132 @@ def owner_judgement(record: dict, view: OrcaView, delivered: dict[str, tuple[int
                    f"{int(waited // 60)} of {int(grace_seconds // 60)} min grace")
 
 
+def local_owner(record: dict) -> int:
+    """The <pid> of a copy made outside any Orca task (`local_<pid>`, no terminal handle), else 0."""
+    found = LOCAL_OWNER_RE.fullmatch(str(record.get("task") or ""))
+    return int(found[1]) if found and not record.get("handle") else 0
+
+
+def _checkout_form(path: Path, project: Path, rev: str, rel: str) -> bool:
+    """Whether a copy's file is ``rev``'s own file as `git archive` wrote it (`*.cmd text eol=crlf`): its bytes differ
+    from the blob, but `git status` in a checkout would call it clean."""
+    target = path / rel
+    if target.is_symlink() or not target.is_file():
+        return False
+    code, want = _git(project, "ls-tree", rev, "--", f":(literal){rel}")
+    got_code, got = _git(project, "hash-object", f"--path={rel}", str(target.absolute()))
+    return (code == got_code == 0 and want.split()[2:3] == got.split()
+            and bool(target.stat().st_mode & stat.S_IXUSR) == want.startswith("100755"))
+
+
+def _differs_from_index(path: Path, rel: str, mode: str, blob: str) -> bool:
+    """Whether the file on disk is not its index entry, asked without ``git diff``, which the hidden bits silence."""
+    target = path / rel
+    info = os.lstat(target)
+    if mode == "120000":
+        if not stat.S_ISLNK(info.st_mode):
+            return True
+        link = os.fsencode(os.readlink(target))
+        digest = hashlib.sha1 if len(blob) == 40 else hashlib.sha256
+        return digest(b"blob %d\0" % len(link) + link).hexdigest() != blob
+    if not stat.S_ISREG(info.st_mode) or bool(info.st_mode & stat.S_IXUSR) != (mode == "100755"):
+        return True
+    code, got = _git(path, "hash-object", f"--path={rel}", str(target.absolute()))
+    return code != 0 or got.strip() != blob
+
+
+def _hidden_hold(path: Path, *, submodules_only: bool = False) -> str:
+    """Why work that ``git status`` and ``ls-files --others`` do not show keeps a worktree, or "".
+
+    An assume-unchanged entry (lower-case tag) holds as it is. A skip-worktree entry (``S``) holds only when its file
+    is on disk and differs: a sparse copy carries the bit on thousands of absent files. A gitlink's folder holds when
+    anything is in it: without its own ``.git`` Git lists none of it. ``submodules_only`` is that gitlink rule alone,
+    for ``backup_and_remove`` (whose path reports hidden-bit edits itself, in ``_verify_patches``)."""
+    try:
+        done = subprocess.run(["git", "-C", str(path), "--no-optional-locks", "ls-files", "-v", "-s", "-z"],
+                              capture_output=True, timeout=600,
+                              env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        if done.returncode != 0:
+            return "git ls-files failed"
+        root = os.fsencode(path)
+        for entry in done.stdout.split(b"\0"):
+            # ~100k entries: the two common kinds, a plain cached file and an absent sparse one, are left unparsed.
+            if not entry or (entry.startswith(b"H ") and not entry.startswith(b"H 160000")):
+                continue
+            meta, name = entry.split(b"\t", 1)
+            gitlink = meta[2:8] == b"160000"
+            if not gitlink and meta[:1] == b"S" and not os.path.lexists(os.path.join(root, name)):
+                continue
+            tag, mode, blob = meta.decode().split()[:3]
+            rel = os.fsdecode(name)
+            if not submodules_only and tag.islower():
+                return f"hidden index state: {rel} (assume-unchanged)"
+            if gitlink:
+                folder = path / rel
+                if folder.is_dir() and not folder.is_symlink() and os.listdir(folder):
+                    return f"submodule directory has content: {rel}"
+            elif not submodules_only and tag == "S" and _differs_from_index(path, rel, mode, blob):
+                return f"hidden index state: {rel} (skip-worktree, differs from the index)"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "cannot check the hidden index state"
+    return ""
+
+
+def local_hold(path: Path, record: dict, project: Path, *, now: float, proc: str = "/proc",
+               idle: bool = True) -> str:
+    """Why a `local_<pid>` copy stays, or "": no task will ever settle it, so EVERY condition has to hold.
+
+    ``idle=False`` is the recheck during removal: the backup's own git reads may have touched the index."""
+    from scratch_allocator import owner_alive
+
+    recorded = record.get("time") if type(record.get("time")) in (int, float) else 0.0
+    named = local_owner(record)
+    for pid in {named, record.get("pid") or named}:
+        if owner_alive(pid, str(record.get("started") or "") if pid == record.get("pid") else "", recorded):
+            return f"owner pid {pid} is alive"
+    if held := busy_paths([path], proc, strict=True):
+        return f"a process holds it (pid {next(iter(held.values()))})"
+    is_git = (path / ".git").is_file()
+    if idle:  # before any git read below, which may rewrite the index
+        quiet = now - _newest_mtime(path, _git_dir(path))
+        if quiet < LOCAL_IDLE_SECONDS:
+            return f"idle only {int(max(quiet, 0) // 60)} of {int(LOCAL_IDLE_SECONDS // 60)} min"
+
+    def disposable(rel: str) -> bool:
+        return rel == WORKER_ALLOCATION_MARKER or any(part in LOCAL_DISPOSABLE for part in rel.split("/"))
+
+    if is_git and empty_shell(path):  # no index, no file: there is nothing for status to protect
+        extra, head, repo = [], "HEAD", path
+    elif is_git:
+        code, out = _git(path, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no")
+        if code != 0 or out.strip():
+            return "git status is not clean" if code == 0 else "git status failed"
+        if hidden := _hidden_hold(path):
+            return hidden
+        code, out = _git(path, "ls-files", "-z", "--others")  # no --exclude-standard: ignored files too
+        if code != 0:
+            return "git ls-files failed"
+        extra = [rel for rel in out.split("\0") if rel and not disposable(rel)]
+        head, repo = "HEAD", path
+    else:
+        head, repo = _marked_rev(path, project), project
+        if not head:
+            return "no revision is recorded for this clean copy"
+        changes = _copy_changes(path, project, head)
+        if isinstance(changes, str):
+            return changes
+        extra = [rel for rel in changes[0]
+                 if not disposable(rel) and not _checkout_form(path, project, head, rel)]
+        if changes[1]:
+            return f"git status is not clean: {len(changes[1])} tracked file(s) deleted, first {changes[1][0]}"
+    if extra:
+        return f"untracked or ignored files to keep ({len(extra)}): " + ", ".join(sorted(extra)[:3])
+    base = main_branch(repo, "refs/remotes/origin")
+    if not base or _git(repo, "merge-base", "--is-ancestor", head, f"refs/remotes/origin/{base}")[0] != 0:
+        return f"HEAD is not contained in origin/{base or 'main'}"
+    return ""
+
+
 LIVE_LAUNCH_HOURS = 24.0   # an unreadable terminal list: a launch this young whose task is not over may still run
 
 
@@ -1375,35 +1697,93 @@ DIFF_PATCH = ("--binary", "--no-textconv", "--no-ext-diff", "--no-color", "--no-
               "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none")
 
 
+class PatchOverCap(OSError):
+    """The diff of one copy passed PATCH_CAP_BYTES; nothing of it is kept."""
+
+
+def _capped_patch(path: Path, args: list[str], env: dict) -> bytes | None:
+    """``git -C path <args>`` output, or None when git failed; reading stops (and git is killed) past the cap."""
+    cap = PATCH_CAP_BYTES
+    timer = None
+    with subprocess.Popen(["git", "-C", str(path), *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env=env) as git:
+        try:
+            timer = threading.Timer(600, git.kill)
+            timer.start()
+            chunks, size = [], 0
+            while chunk := git.stdout.read(1 << 20):
+                size += len(chunk)
+                if size > cap:
+                    raise PatchOverCap(f"its patch over {cap >> 20} MB: too big to back up; kept")
+                chunks.append(chunk)
+        finally:
+            if timer is not None:
+                timer.cancel()
+            git.kill()
+    return b"".join(chunks) if git.returncode == 0 else None
+
+
 def _dirt(path: Path) -> tuple[bytes | None, list[str], list[str]]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
-        diff = subprocess.run(["git", "-C", str(path), "diff", *DIFF_PATCH, "HEAD"], capture_output=True, timeout=600,
-                              env=env)
+        diff = _capped_patch(path, ["diff", *DIFF_PATCH, "HEAD"], env)
         files = subprocess.run(["git", "-C", str(path), "ls-files", "-z", "--others", "--exclude-standard"],
                                capture_output=True, timeout=600, env=env)
         ign = subprocess.run(["git", "-C", str(path), "ls-files", "-z", "--others", "--ignored", "--exclude-standard"],
                              capture_output=True, timeout=600, env=env)
+    except PatchOverCap:
+        raise
     except (OSError, subprocess.SubprocessError):
         return None, [], []
-    if diff.returncode != 0 or files.returncode != 0 or ign.returncode != 0:
+    if diff is None or files.returncode != 0 or ign.returncode != 0:
         return None, [], []
     untracked = [f for f in files.stdout.decode("utf-8", "surrogateescape").split("\0")
                  if f and f != WORKER_ALLOCATION_MARKER and "node_modules" not in f.split("/")]
     ignored = [f for f in ign.stdout.decode("utf-8", "surrogateescape").split("\0")
                if f and f != WORKER_ALLOCATION_MARKER
                and not any(part in IGNORED_SKIP for part in f.split("/")) and f not in untracked]
-    return diff.stdout, untracked, ignored
+    return diff, untracked, ignored
 
 
 def _index_patch(path: Path) -> bytes | None:
     try:
-        index = subprocess.run(["git", "-C", str(path), "diff", "--cached", *DIFF_PATCH, "HEAD"],
-                               timeout=600, capture_output=True, check=True,
-                               env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
-        return index.stdout
+        return _capped_patch(path, ["diff", "--cached", *DIFF_PATCH, "HEAD"],
+                             {k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+    except PatchOverCap:
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def empty_shell(path: Path) -> bool:
+    """A worktree that never got its checkout: no index, and no file besides ``.git`` and the allocation marker.
+    Git would read it as every tracked file deleted and build that as one patch."""
+    if not (path / ".git").is_file() or (path / ".git").is_symlink():
+        return False
+    code, index = _git(path, "rev-parse", "--path-format=absolute", "--git-path", "index")
+    if code != 0 or not index.strip() or os.path.lexists(index.strip()):
+        return False
+    try:
+        if set(os.listdir(path)) - {".git", ".runtime"}:
+            return False
+        runtime = path / ".runtime"
+        if not os.path.lexists(runtime):
+            return True
+        return not runtime.is_symlink() and set(os.listdir(runtime)) <= {Path(WORKER_ALLOCATION_MARKER).name}
+    except OSError:
+        return False
+
+
+def _intent_to_add(path: Path, index: Path | None = None) -> bytes:
+    """NUL-separated `git add -N` paths. `git diff --cached` omits them, while the index lists them; an entry the
+    index lacks altogether is the only way a file can read as added between index and work tree."""
+    from scratch_allocator import git_env
+
+    env = dict(git_env(), GIT_OPTIONAL_LOCKS="0")
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    return subprocess.run(["git", "-C", str(path), "diff-files", "--diff-filter=A", "--name-only", "--no-renames",
+                           "-z"], env=env, capture_output=True, check=True, timeout=600).stdout
 
 
 def _verify_patches(path: Path, head: str, patch: bytes, index_patch: bytes) -> None:
@@ -1430,6 +1810,13 @@ def _verify_patches(path: Path, head: str, patch: bytes, index_patch: bytes) -> 
             run("read-tree", head, index=restored)
             if data:
                 run("apply", "--cached", "--binary", "--whitespace=nowarn", index=restored, data=data)
+            if name == "index.patch" and (intended := _intent_to_add(path, expected)):
+                # What `restore_backup` does with ITA_NAME; the entries are then compared like any other.
+                env["GIT_LITERAL_PATHSPECS"] = "1"
+                run("add", "-N", "-f", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul",
+                    index=restored, data=intended)
+                if _intent_to_add(path, restored) != intended:
+                    raise OSError(f"{ITA_NAME} restored entries differ")
             if name == "dirt.patch":
                 # Git's assume-unchanged and skip-worktree bits can hide an edited file from diff.
                 # Clear them in the verification index so a hidden edit holds the source.
@@ -1558,6 +1945,10 @@ def _write_backup(dest: Path, path: Path, head: str, branch: str, patch: bytes, 
         target.write_bytes(data)
         if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(data).digest():
             raise OSError(f"{name} read back differs")
+    if (path / ".git").is_file() and (intended := _intent_to_add(path)):
+        (dest / ITA_NAME).write_bytes(intended)
+        if (dest / ITA_NAME).read_bytes() != intended:
+            raise OSError(f"{ITA_NAME} read back differs")
     _tar(dest, "untracked.tar.gz", path, untracked)
     if ignored:
         _tar(dest, "ignored.tar.gz", path, ignored)
@@ -1607,6 +1998,11 @@ def restore_backup(backup: Path, checkout: Path) -> list[str]:
         code, err = _git_err(checkout, "apply", "--binary", "--whitespace=nowarn", str(backup / "dirt.patch"))
         if code != 0:
             raise OSError(f"git apply failed: {err[:200]}")
+    if (backup / ITA_NAME).is_file():
+        code, err = _git_err(checkout, "--literal-pathspecs", "add", "-N", "-f", "--sparse",
+                             f"--pathspec-from-file={backup / ITA_NAME}", "--pathspec-file-nul")
+        if code != 0:
+            raise OSError(f"git add -N failed: {err[:200]}")
     skipped: list[str] = []
     for rel in _read_deleted(backup):
         try:
@@ -1657,7 +2053,8 @@ def backup_and_remove(c: Candidate, project: Path, runtime: Path, cfg: DiskConfi
                       legacy: dict | None = None, release_pid: int | None = None,
                       explicit_release: bool = False, aged: bool = False, lane_root: Path | None = None,
                       pushed: Callable[[Path], bool] | None = None, claims: AgeClaims | None = None,
-                      remover: Callable[[Path, dict], str] | None = None, extra: dict | None = None) -> dict:
+                      remover: Callable[[Path, dict], str] | None = None, extra: dict | None = None,
+                      keep_if: Callable[[], str] | None = None) -> dict:
     """Rule 3: never while held; unpushed -> backup ref; dirty -> patch + tar; reflog-only commits -> local ref;
     then remove. Returns the log row.
 
@@ -1701,6 +2098,8 @@ def backup_and_remove(c: Candidate, project: Path, runtime: Path, cfg: DiskConfi
         if aged:
             return aged_hold(allocator, c.path, proc=proc, lane_root=lane_root) or claimed.hold(c.path, fresh=fresh)
         ignore_argv = release_ancestors(proc) if explicit_release else frozenset()
+        if keep_if and fresh and (why := keep_if()):
+            return why
         return removal_hold(allocator, c.path, settled, proc=proc, legacy=legacy, release_pid=release_pid,
                             ignore_argv=ignore_argv, lane_root=lane_root)
 
@@ -1737,7 +2136,10 @@ def backup_and_remove(c: Candidate, project: Path, runtime: Path, cfg: DiskConfi
         row["incident"] = f"{c.path}: {row['kept']}; kept"[:300]
         return row
     rev = "" if c.git else clean_revision()
-    partial = never_checked_out()
+    partial = never_checked_out() or (c.git and empty_shell(c.path))
+    if c.git and (submodule := _hidden_hold(c.path, submodules_only=True)):
+        row["kept"] = submodule
+        return row
     index_patch = b""
     deleted: list[str] = []             # a linked tree's deletions are in its patch
     if rev:  # A clean copy's commit lives in the project.
@@ -1764,8 +2166,15 @@ def backup_and_remove(c: Candidate, project: Path, runtime: Path, cfg: DiskConfi
                 return row
             patch, untracked, ignored = b"", changes[0], []
         else:
-            patch, untracked, ignored = _dirt(c.path)
-            index_patch = _index_patch(c.path)
+            try:
+                patch, untracked, ignored = _dirt(c.path)
+                index_patch = _index_patch(c.path)
+            except PatchOverCap as exc:
+                row["kept"] = str(exc)
+                row["incident"] = f"{c.path}: {exc}"[:300]
+                if apply and not _keep_logged(runtime, str(c.path), row["kept"]):
+                    log_removal(runtime, row)
+                return row
     else:
         patch, untracked, ignored = None, [], []
     if patch is None or index_patch is None:
@@ -1798,6 +2207,15 @@ def backup_and_remove(c: Candidate, project: Path, runtime: Path, cfg: DiskConfi
         return row
     row.update(unpushed=unpushed, dirty=dirty, untracked=len(untracked), ignored=len(ignored), deleted=len(deleted),
                ignoredMb=round(ignored_bytes / 1e6, 3), patchBytes=len(patch))
+    if explicit_release and c.git and not partial:
+        # A hand release is for finished work. (A killed checkout has no index to commit from; its
+        # files go to the backup, as in the owner pass.) A link named like a build folder holds no work of its own.
+        work = [rel for rel in untracked
+                if not ((c.path / rel).is_symlink() and Path(rel).name in IGNORED_SKIP)]
+        if patch or index_patch or work:
+            row["kept"] = "uncommitted work" + (f" ({len(work)} untracked, {work[0]} first)" if work else
+                                                " (tracked files)") + "; commit it before the release"
+            return row
     if ignored_bytes > IGNORED_CAP_BYTES:
         row["kept"] = "ignored files over the backup cap"
         row["incident"] = (f"{c.path}: {ignored_bytes / 1e6:.0f} MB of ignored files > "
@@ -1818,14 +2236,18 @@ def backup_and_remove(c: Candidate, project: Path, runtime: Path, cfg: DiskConfi
             log_removal(runtime, row)
             return row
     if unpushed:
-        ref = f"backup/{date}-{c.path.name}" + (f"-{rev[:9]}" if rev else "")
-        code, err = _git_err(project if rev else c.path, "push", "origin", f"{rev or 'HEAD'}:refs/heads/{ref}")
-        if code != 0:
-            row["kept"] = "backup push failed"
-            row["incident"] = f"{c.path}: push of its unpushed HEAD to {ref} failed ({err[:120]}); kept"
-            log_removal(runtime, row)
-            return row
-        row["backupRef"] = ref
+        kept = kept_in_project(project, head)
+        if kept:
+            row["keptBy"] = kept
+        else:
+            ref = f"backup/{date}-{c.path.name}" + (f"-{rev[:9]}" if rev else "")
+            code, err = _git_err(project if rev else c.path, "push", "origin", f"{rev or 'HEAD'}:refs/heads/{ref}")
+            if code != 0:
+                row["kept"] = "backup push failed"
+                row["incident"] = f"{c.path}: push of its unpushed HEAD to {ref} failed ({err[:120]}); kept"
+                log_removal(runtime, row)
+                return row
+            row["backupRef"] = ref
     if dirty:
         dest = Path(cfg.backup_root) / date / c.path.name
         if dest.exists():
@@ -1834,7 +2256,7 @@ def backup_and_remove(c: Candidate, project: Path, runtime: Path, cfg: DiskConfi
             row["backupMb"] = round(_write_backup(dest, c.path, head, branch, patch, untracked,
                                                   row.get("backupRef", ""), ignored, deleted,
                                                   index_patch=index_patch) / 1e6, 3)
-        except (OSError, tarfile.TarError) as exc:
+        except (OSError, tarfile.TarError, subprocess.SubprocessError) as exc:
             row["kept"] = "dirt backup failed"
             row["incident"] = f"{c.path}: dirt backup to {dest} failed ({type(exc).__name__}: {exc}); kept"[:300]
             log_removal(runtime, row)
@@ -1844,11 +2266,14 @@ def backup_and_remove(c: Candidate, project: Path, runtime: Path, cfg: DiskConfi
         same_dirt = (clean_revision() == rev
                      and _copy_changes(c.path, project, rev, extracting=half_extracted()) == (untracked, deleted))
     elif partial:
-        same_dirt = (never_checked_out() and _git(c.path, "rev-parse", "HEAD")[1].strip() == head
+        same_dirt = ((never_checked_out() or empty_shell(c.path)) and _git(c.path, "rev-parse", "HEAD")[1].strip() == head
                      and _copy_changes(c.path, project, head, pointer=True) == (untracked, deleted))
     else:
-        same_dirt = (_git(c.path, "rev-parse", "HEAD")[1].strip() == head
-                     and _index_patch(c.path) == index_patch and _dirt(c.path) == (patch, untracked, ignored))
+        try:
+            same_dirt = (_git(c.path, "rev-parse", "HEAD")[1].strip() == head
+                         and _index_patch(c.path) == index_patch and _dirt(c.path) == (patch, untracked, ignored))
+        except PatchOverCap:
+            same_dirt = False
     try:
         same_dirt = (same_dirt
                      and not _nested_git_hold(c.path, worktree=c.git, archived={*untracked_before, *ignored_before})
@@ -1860,6 +2285,24 @@ def backup_and_remove(c: Candidate, project: Path, runtime: Path, cfg: DiskConfi
         row["kept"] = "copy changed during backup verification"
         log_removal(runtime, row)
         return row
+    from scratch_allocator import Refused
+
+    try:
+        with allocator.removing(c.path):
+            return _final_removal(c, project, runtime, row, allocator, held_now, baseline, cache_root, legacy,
+                                  managed_lock, remover)
+    except Refused as exc:
+        row["kept"] = "an allocation is writing it" if "writing" in str(exc) else "it is being released"
+        log_removal(runtime, row)
+        return row
+
+
+def _final_removal(c: Candidate, project: Path, runtime: Path, row: dict, allocator, held_now: Callable[..., str],
+                   baseline: dict, cache_root: Path, legacy: dict | None, managed_lock: bool,
+                   remover: Callable[[Path, dict], str] | None) -> dict:
+    """The last checks and the removal itself, under the allocator's release claim (``backup_and_remove``)."""
+    from scratch_allocator import owner
+
     if hold := held_now(fresh=True):
         row["kept"] = hold
         log_removal(runtime, row)
@@ -1893,15 +2336,17 @@ def backup_and_remove(c: Candidate, project: Path, runtime: Path, cfg: DiskConfi
             if code:
                 row["kept"] = "could not unlock allocator worktree"
                 return row
-        if remover:
-            failed = remover(c.path, row)
-        else:
-            code, message = _git_err(project, "worktree", "remove", "--force", str(c.path), timeout=600)
-            failed = f"git worktree removal failed: {message[:140]}" if code or c.path.exists() else ""
-        ok = not failed and not c.path.exists()
-        if not ok:
-            row["kept"] = failed or "removal left the path"
-            if managed_lock and c.path.exists():
+        try:
+            if remover:
+                failed = remover(c.path, row)
+            else:
+                code, message = _git_err(project, "worktree", "remove", "--force", str(c.path), timeout=600)
+                failed = f"git worktree removal failed: {message[:140]}" if code or c.path.exists() else ""
+            ok = not failed and not c.path.exists()
+            if not ok:
+                row["kept"] = failed or "removal left the path"
+        finally:
+            if managed_lock and not ok and c.path.exists():
                 _git(project, "worktree", "lock", "--reason", WORKTREE_LOCK, str(c.path))
     if not c.git and c.path.exists():
         try:
@@ -1975,10 +2420,10 @@ def prune_backups(root: Path, keep_days: float, *, now: float | None = None, app
 
 
 class _PassLock:
-    """One applying owner pass at a time (Guardian tick vs a drainer-started pass); a busy lock = skip."""
+    r"""One applying owner pass at a time (Guardian tick vs a drainer-started pass); a busy lock = skip."""
 
-    def __init__(self, runtime: Path, enabled: bool = True):
-        self.path, self.fh, self.enabled = Path(runtime) / LOCK_NAME, None, enabled
+    def __init__(self, runtime: Path, enabled: bool = True, wait: float = 0.0):
+        self.path, self.fh, self.enabled, self.wait = Path(runtime) / LOCK_NAME, None, enabled, wait
 
     def __enter__(self) -> bool:
         if not self.enabled:  # a dry-run writes nothing, not even the lock file
@@ -1990,13 +2435,27 @@ class _PassLock:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.fh = self.path.open("a")
-            fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
         except OSError:
-            if self.fh:
-                self.fh.close()
-                self.fh = None
             return False
+        deadline, announced = time.monotonic() + self.wait, False
+        try:
+            while True:
+                try:
+                    fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return True
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if not announced:
+                        print("disk_guard: waiting for the owner pass lock", file=sys.stderr, flush=True)
+                        announced = True
+                    time.sleep(min(0.25, remaining))
+        except OSError:
+            pass
+        self.fh.close()
+        self.fh = None
+        return False
 
     def __exit__(self, *exc) -> None:
         if self.fh:
@@ -2095,7 +2554,19 @@ def owner_pass(cache_root: Path, project: Path, runtime: Path, cfg: DiskConfig, 
                 verdict = "the live build came from it"
             elif c.kind == "clean":
                 verdict = clean_keep_reason(c.path, live_n, live_src, numbers)
-            if not verdict:
+            local = local_owner(c.owner)
+            keep_if = None
+            if not verdict and local:  # no task and no tab: its own, stricter rule
+                verdict = local_hold(c.path, c.owner, project, now=now, proc=proc)
+                if not verdict:
+                    if users is None:
+                        users = live_users([x.path for x in cands], view, launches, project, runtime, cache_root,
+                                           now)
+                    verdict = "; ".join(u["why"] for u in users.get(str(c.path)) or [])
+                if not verdict:
+                    c.reason = f"owner process local_{local} is gone; clean, pushed, idle"
+                    keep_if = lambda c=c: local_hold(c.path, c.owner, project, now=now, proc=proc, idle=False)
+            elif not verdict:
                 gone, why = owner_judgement(c.owner, view, delivered, cursor, now,
                                             cfg.owner_grace_hours * 3600, since, seen_on)
                 if gone and mass:
@@ -2122,8 +2593,9 @@ def owner_pass(cache_root: Path, project: Path, runtime: Path, cfg: DiskConfig, 
                 continue
             legacy = c.owner if "pid" not in c.owner else None
             row = backup_and_remove(c, project, runtime, cfg, apply=apply, now=now, proc=proc,
-                                    settled=settled, cache_root=cache_root, allocator=allocator, legacy=legacy,
-                                    lane_root=lane_root)
+                                    settled=settled | {c.owner["task"]} if local else settled,
+                                    cache_root=cache_root, allocator=allocator, legacy=legacy,
+                                    lane_root=lane_root, keep_if=keep_if)
             if row.get("kept"):
                 row["verdict"] = row["kept"]
             if row.get("incident"):
@@ -2296,11 +2768,11 @@ def _orca_wt_dirty(path: Path, git: Callable[..., tuple[int, str]] | None = None
 
 
 def _orca_wt_pushed(path: Path, git: Callable[..., tuple[int, str]] | None = None) -> bool:
-    r"""HEAD is safe elsewhere: contained in some origin branch, or landed in the local ``master``."""
+    r"""HEAD is safe elsewhere: contained in some origin branch, or landed in the local main branch."""
     code, out = _git_call(git, path, ["for-each-ref", "--format=%(refname)", "--contains", "HEAD",
-                                      "refs/remotes/origin", "refs/heads/master"])
+                                      "refs/remotes/origin", *(f"refs/heads/{name}" for name in MAIN_BRANCHES)])
     return code == 0 and any((ref.startswith("refs/remotes/origin/") and ref != "refs/remotes/origin/HEAD")
-                             or ref == "refs/heads/master" for ref in out.splitlines())
+                             or ref.removeprefix("refs/heads/") in MAIN_BRANCHES for ref in out.splitlines())
 
 
 def _orca_wt_idle_seconds(path: Path, row: dict, now: float) -> float:
@@ -2536,12 +3008,12 @@ def merged_branches_pass(project: Path, runtime: Path, *, now: float | None = No
                          remote: bool = False, git: Callable[..., tuple[int, str]] | None = None,
                          touched: Callable[[str, float], float] | None = None,
                          push: Callable[[list[tuple[str, str]]], tuple[int, str]] | None = None) -> dict:
-    r"""A branch is deleted only when ALL hold: its tip is an ancestor of ``refs/heads/master`` (``--merged``: no commit
-    is lost, the name is the only thing that goes); it is not ``master`` nor ``backup/*``; no worktree has it
+    r"""A branch is deleted only when ALL hold: its tip is an ancestor of the main branch (``--merged``: no commit is
+    lost, the name is the only thing that goes); it is not ``main``, ``master`` nor ``backup/*``; no worktree has it
     checked out; its ref has not moved for 2 h. Deletion is ``git update-ref -d <ref> <sha>`` (refuses if the
     ref moved meanwhile). Each deletion is one ``"kind": "merged-branch"`` row (branch + sha) in
     ``.runtime/disk_guard.jsonl``, so ``git branch <name> <sha>`` restores it.
-    An origin twin is deleted only if its tip is an ancestor of ``refs/remotes/origin/master`` (lossless on the
+    An origin twin is deleted only if its tip is an ancestor of the main branch of origin (lossless on the
     remote too), with ``--force-with-lease`` on that tip. Any unreadable git answer judges nothing.
 
     Returns {"error", "rows": [{branch, sha, verdict, removed}], "deleted": [...], "remoteDeleted": [...],
@@ -2554,7 +3026,11 @@ def merged_branches_pass(project: Path, runtime: Path, *, now: float | None = No
     except RuntimeError as exc:
         out["error"] = str(exc)
         return out
-    code, listing = _git_call(git, project, ["for-each-ref", "--merged", "refs/heads/master",
+    base = main_branch(project, git=git)
+    if not base:
+        out["error"] = f"no branch called {' or '.join(MAIN_BRANCHES)}"
+        return out
+    code, listing = _git_call(git, project, ["for-each-ref", "--merged", f"refs/heads/{base}",
                                              "--format=%(refname:short) %(objectname) %(committerdate:unix)",
                                              "refs/heads"])
     if code != 0:
@@ -2574,8 +3050,8 @@ def merged_branches_pass(project: Path, runtime: Path, *, now: float | None = No
         except ValueError:
             committed = 0.0
         verdict = ""
-        if name == "master":
-            verdict = "master"
+        if name in MAIN_BRANCHES:
+            verdict = "main branch"
         elif name.startswith(MERGED_BRANCH_KEEP_PREFIXES):
             verdict = "backup branch"
         elif name in checked_out:
@@ -2592,7 +3068,7 @@ def merged_branches_pass(project: Path, runtime: Path, *, now: float | None = No
                 verdict = "update-ref -d refused (the ref moved)"
             log_removal(runtime, {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                                   "kind": MERGED_BRANCH_KIND, "branch": name, "sha": sha, "path": "",
-                                  "reason": "merged into master, not checked out, idle >= 2 h",
+                                  "reason": f"merged into {base}, not checked out, idle >= 2 h",
                                   "applied": True, "removed": removed})
         row = {"branch": name, "sha": sha, "verdict": verdict, "removed": removed}
         out["rows"].append(row)
@@ -2600,13 +3076,14 @@ def merged_branches_pass(project: Path, runtime: Path, *, now: float | None = No
             out["deleted"].append(name)
     if apply and remote and out["deleted"]:
         twins: list[tuple[str, str]] = []
+        remote_base = main_branch(project, "refs/remotes/origin", git)
         for name in out["deleted"]:
             rc, tip = _git_call(git, project, ["rev-parse", "-q", "--verify", f"refs/remotes/origin/{name}"])
             tip = tip.strip()
             if rc != 0 or not tip:
                 continue
-            rc, _ = _git_call(git, project, ["merge-base", "--is-ancestor", tip, "refs/remotes/origin/master"])
-            if rc == 0:
+            rc, _ = _git_call(git, project, ["merge-base", "--is-ancestor", tip, f"refs/remotes/origin/{remote_base}"])
+            if remote_base and rc == 0:
                 twins.append((name, tip))
         if twins:
             rc, _ = (push or (lambda rows: _push_delete(project, rows)))(twins)
@@ -2615,7 +3092,7 @@ def merged_branches_pass(project: Path, runtime: Path, *, now: float | None = No
             for name, tip in twins:
                 log_removal(runtime, {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                                       "kind": MERGED_BRANCH_KIND, "branch": f"origin/{name}", "sha": tip, "path": "",
-                                      "reason": "origin twin, tip in origin/master", "applied": True,
+                                      "reason": f"origin twin, tip in origin/{remote_base}", "applied": True,
                                       "removed": rc == 0})
     _merged_branch_state(runtime, out, now)
     return out
@@ -2637,7 +3114,7 @@ def _push_delete(project: Path, rows: list[tuple[str, str]], timeout: float = 18
 
 def _merged_branch_state(runtime: Path, out: dict, now: float) -> None:
     data = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-            "mergedLeft": sum(1 for row in out["rows"] if row["branch"] != "master" and not row["removed"]),
+            "mergedLeft": sum(1 for row in out["rows"] if row["branch"] not in MAIN_BRANCHES and not row["removed"]),
             "deleted": len(out["deleted"]), "remoteDeleted": len(out["remoteDeleted"]),
             "worktrees": out["worktrees"], "cap": out["cap"]}
     try:
@@ -2855,8 +3332,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--orca-root", default=ORCA_WT_ROOT, help="the Orca workspace dir to judge (direct children only)")
     ap.add_argument("--stray", action="store_true", help="run only the stray-worktree pass")
     ap.add_argument("--merged-branches", action="store_true",
-                    help="run only the OWR-06 merged-branch pass (local; add --remote for origin twins)")
-    ap.add_argument("--remote", action="store_true", help="--merged-branches: also delete origin twins in origin/master")
+                    help="run only the merged-branch pass (local; add --remote for origin twins)")
+    ap.add_argument("--remote", action="store_true", help="--merged-branches: also delete origin twins the main branch of origin holds")
     ap.add_argument("--restore", nargs=2, metavar=("BACKUP", "CHECKOUT"),
                     help="put a removal backup onto a fresh checkout of the HEAD its HEAD.txt names")
     ap.add_argument("--cache-root", default=str(CACHE_ROOT))
@@ -2909,11 +3386,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"branches: {done['error']}")
             return 0
         gone = [r for r in done["rows"] if not r["verdict"]]
-        print(f"merged branches ({'apply' if apply else 'dry-run'}): {len(done['rows'])} merged into master; "
+        print(f"merged branches ({'apply' if apply else 'dry-run'}): {len(done['rows'])} merged; "
               f"{'deleted' if apply else 'would delete'} {len(done['deleted']) if apply else len(gone)}"
               + (f"; origin twins deleted {len(done['remoteDeleted'])}" if apply and args.remote else ""))
         for r in done["rows"]:
-            if r["verdict"] and r["branch"] != "master":
+            if r["verdict"] and r["branch"] not in MAIN_BRANCHES:
                 print(f"  keep         {r['branch']}  [{r['verdict']}]")
         print(branch_hygiene_line(runtime))
         return 0

@@ -1,4 +1,4 @@
-r"""Live incident (.runtime/guardian.log 02:16-06:28Z): the Guardian re-bound Producer term_ee8c9ef8 after a rotation,
+r"""Live incident (.runtime/guardian.log 02:16-06:28Z): the Guardian re-bound Producer term_00000002 after a rotation,
 typed the brief while the seat was busy, never saw the receipt, and `tick()` returned early on every tick for 4 h —
 no queue launch (an owner P0 row stayed pending), no mailbox nudge (6 worker_done unread), no reaping. The seat was
 working as the Producer the whole time. Stub Orca only (FakeOrca from test_guardian); no real worker launches."""
@@ -9,7 +9,6 @@ import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from _gitenv import clean_git_env
 
 import guardian

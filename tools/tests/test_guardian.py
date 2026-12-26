@@ -1,12 +1,13 @@
 """Tests for the small generic Guardian (`tools/guardian.py`).
 
-The Guardian's only side effect is the Orca CLI, funnelled through one wrapper, so the
-whole watchdog is exercised against a fake that returns terminal lists and screens and
-records every call. A fake clock makes the idle / seat-age windows deterministic.
+FakeOrca supplies terminal lists and screens and records every call. A fake clock
+makes the idle / seat-age windows deterministic. The shared harness reports a
+running watcher and rejects attempts to start one.
 """
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -29,6 +30,61 @@ def workdir():
     """
     with tempfile.TemporaryDirectory() as directory:
         yield Path(directory)
+
+
+@pytest.fixture(autouse=True)
+def host_tmp_denied(monkeypatch, workdir):
+    """no test here may touch the host's temp or agent-scratch directory.
+
+    Call-denial spies: the Guardian's temp probe (``probe_temp_writable`` asking ``tempfile.gettempdir``) and the
+    host's agent scratch directory (``mkdir`` / ``chmod`` of ``~/.cache/producer-suite/tmp``). A hit fails the
+    test on the spot (``pytest.fail`` is not an ``Exception``, so ``tick`` cannot swallow it) and is recorded.
+    """
+    host_agent = Path(guardian.agent_tmp_dir())
+    hits: list[str] = []
+    real_gettempdir, real_chmod, real_mkdir = tempfile.gettempdir, os.chmod, Path.mkdir
+
+    def deny(what: str) -> None:
+        hits.append(what)
+        pytest.fail(f"host temp operation in a Guardian test: {what}")
+
+    def gettempdir(*args, **kwargs):
+        if sys._getframe(1).f_code.co_name == "probe_temp_writable":
+            deny("temp probe via tempfile.gettempdir")
+        return real_gettempdir(*args, **kwargs)
+
+    def chmod(path, *args, **kwargs):
+        if Path(os.fspath(path)) == host_agent:
+            deny(f"os.chmod {host_agent}")
+        return real_chmod(path, *args, **kwargs)
+
+    def mkdir(self, *args, **kwargs):
+        if self == host_agent:
+            deny(f"Path.mkdir {host_agent}")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "gettempdir", gettempdir)
+    monkeypatch.setattr(os, "chmod", chmod)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    yield hits
+    assert hits == []
+
+
+@pytest.fixture(autouse=True)
+def agent_tmp_redirected(monkeypatch, workdir, host_tmp_denied):
+    """A launch makes the agent scratch directory (``ensure_agent_tmp_dir``, guardian.py:4178); here it is test-owned.
+
+    The call is kept (the launch path still runs it) and only its target moves into the throwaway ``workdir``.
+    """
+    real = guardian.ensure_agent_tmp_dir
+    calls: list[object] = []
+
+    def ensure(path=None):
+        calls.append(path)
+        return real(Path(workdir) / "agent-tmp")
+
+    monkeypatch.setattr(guardian, "ensure_agent_tmp_dir", ensure)
+    return calls
 
 
 # ------------------------------------------------------------------ fakes
@@ -186,6 +242,11 @@ class NoGit:
         return 0, "", ""
 
 
+def _deny_popen(argv, **kwargs):
+    # Guardian._step catches ordinary exceptions and would hide an AssertionError.
+    pytest.fail(f"unexpected Guardian subprocess: {argv!r}")
+
+
 def harness(workdir: Path, config: GuardianConfig, *, autonomy: bool = True, start: float = 100.0, **extra):
     fake = FakeOrca()
     clock = Clock(start)
@@ -197,6 +258,9 @@ def harness(workdir: Path, config: GuardianConfig, *, autonomy: bool = True, sta
     project = runtime / "proj"
     (project / "work/agents/state").mkdir(parents=True, exist_ok=True)
     kwargs = dict(orca=fake, clock=clock, runtime=runtime, project=project, sleep=clock.advance,
+                  popen=_deny_popen,
+                  # hermetic temp probe: the real one writes, fsyncs and unlinks a file in the host's temp dir every tick
+                  temp_probe=lambda: guardian.TempProbe(ok=True),
                   git_runner=NoGit(), probe_runner=lambda command, env, timeout: 0,
                   tmp_usage_probe=lambda: guardian.TmpUsage(ok=True, used=10, size=100, quota=0, limit=100, pct=10.0))
     kwargs.update(extra)
@@ -320,11 +384,114 @@ def test_missing_producer_launches_and_bootstraps(workdir):
     assert guardian_obj.binding["bootstrapped"] is True  # the receipt was seen on a fresh screen
 
 
-def test_idle_producer_nudged_once(workdir):
+CODEX_FREE = "› Ask Codex to do anything\n  GPT-6.3-Astra high · /project\n  ← for agents · ? for shortcuts"
+CODEX_QUEUE = ("• Working (2m 52s • esc to interrupt) · 2 background terminals running\n"
+               "• Queued follow-up inputs\n  ↳ GUARDIAN: autonomy ON\n    roster\n    more seats\n"
+               "    …\n    shift+← edit last queued message\n" + CODEX_FREE)
+
+
+def _codex_seat(workdir):
+    g, fake, clock = harness(workdir, make_config(routes=[guardian.Route("astra", "codex")]))
+    handle = fake.add("Producer", agent="codex", screen=CODEX_FREE)
+    g.state["binding"] = {"handle": handle, "route": "astra", "startedAt": 1, "bootstrapped": True}
+    return g, fake, handle
+
+
+def test_codex_queue_does_not_hide_busy_or_allow_duplicate_input(workdir):
+    g, fake, handle = _codex_seat(workdir)
+    fake.screens[handle] = CODEX_QUEUE
+    assert guardian._is_busy(CODEX_QUEUE)
+    assert not g._composer_free(handle)
+    assert not guardian._is_busy(CODEX_QUEUE.replace("• Working (", "Earlier output ("))
+
+
+def test_codex_composer_is_rendered_even_without_a_draft_field(workdir):
+    g, fake, handle = _codex_seat(workdir)
+    for text in ("owner draft", "[Pasted Content 1140 chars]", "GUARDIAN: partial text"):
+        fake.screens[handle] = CODEX_FREE.replace("Ask Codex to do anything", text)
+        assert not g._composer_free(handle)
+    fake.screens[handle] = "Earlier: [Pasted Content 1140 chars]\n" + CODEX_FREE
+    assert g._composer_free(handle)
+    fake.drafts[handle] = "live edit"
+    assert not g._composer_free(handle)
+
+
+def test_codex_mailbox_needs_turn_receipt_and_never_blind_enter(workdir):
+    g, fake, handle = _codex_seat(workdir)
+    g._mailbox_lag = lambda: (12, 10)
+    g._producer_backlog = lambda lines, cursor: lines - cursor
+    g.mailbox_since = (10, 1)
+    stage = "input_accepted"
+    def observe(*args, **kwargs):
+        if args[:2] == ("terminal", "send"):
+            fake.calls.append(list(args))
+            return {"result": {"accepted": True, "requestId": "request-1", "stage": stage}}
+        return fake(*args, **kwargs)
+    g.orca = observe
+    assert not g._mailbox_nudge(handle, 900, 1000)
+    assert not any(a["kind"] == "mailbox-nudge" for a in g.actions)
+    assert not g._mailbox_nudge(handle, 900, 1060)
+    stage = "turn_started"
+    assert g._mailbox_nudge(handle, 900, 1310)
+    calls = [c for c in fake.calls if c[:2] == ["terminal", "send"]]
+    assert len(calls) == 2
+    assert all("--text" in c and "--enter" in c and "--wait-submit" in c for c in calls)
+    assert _flag(calls[-1], "--retry-request") == "request-1"
+    assert _send_text(calls[0]) == _send_text(calls[1])
+
+
+def test_codex_roster_prompt_stays_short_and_owner_draft_wins_race(workdir):
+    g, fake, handle = _codex_seat(workdir)
+    text = g._nudge_text([(Seat("long-seat-name-" + str(i), "test", 4), 0) for i in range(20)], [])
+    assert len(text) < 300 and "queue" in text.lower()
+    fake.screens[handle] = CODEX_FREE.replace("Ask Codex to do anything", "owner typing")
+    assert not g._type_checked(handle, text)
+    assert not _sent(fake)
+
+
+def test_codex_no_steering_a_quoted_vibe_hint_or_unknown_paste(workdir):
+    g, fake, handle = _codex_seat(workdir)
+    fake.screens[handle] = "Enter to steer\n" + CODEX_FREE + "\n[Pasted Content 1140 chars]"
+    assert not g._composer_free(handle)
+    assert not g._release_queue(handle, fake.screens[handle], 1000)
+    assert not any(c[:2] == ["terminal", "send"] for c in fake.calls)
+
+
+def test_codex_only_turn_started_proves_submission():
+    assert guardian._turn_started({"submission": {"stages": ["input_accepted", "turn_started"]}})
+    assert guardian._turn_started({"stages": [{"stage": "input_accepted"}, {"stage": "turn_started"}]})
+    assert not guardian._turn_started({"accepted": True, "warnings": ["turn_started"]})
+    assert not guardian._turn_started({"stage": "input_accepted"})
+
+
+def test_codex_queued_rotate_preserves_draft_and_recovers_on_deadline(workdir):
+    g, fake, handle = _codex_seat(workdir)
+    fake.screens[handle] = CODEX_FREE.replace("Ask Codex to do anything", "[Pasted Content 1140 chars]")
+    row = fake.terminals[0]
+    now = g.config.seat_max_seconds + 2
+    assert g._rotation_step(row, fake.screens[handle], now)
+    assert g.state["rotation"]["asks"] == 0
+    assert not _sent(fake)
+    g.pick_route = lambda *args: g.config.routes[0]
+    launches = []
+    g._launch = lambda route, reason, now: launches.append(reason)
+    assert g._rotation_step(row, fake.screens[handle],
+                            now + g.config.rotate_ask_minutes * 60 * g.config.rotate_max_asks + 1)
+    assert launches == ["rotation-recovery"]
+    assert not _sent(fake) and not _closes(fake)
+
+
+def test_idle_producer_nudged_once(workdir, monkeypatch):
     guardian_obj, fake, _clock = harness(workdir, make_config())
+    assert guardian_obj.runtime == workdir and guardian_obj.project == workdir / "proj"
+    assert guardian_obj.popen is _deny_popen
+    monkeypatch.setattr(guardian, "headless_browser_rows", lambda **kwargs: [])
+    monkeypatch.setattr(guardian_obj, "_spawn", lambda argv, tag, now, line="": tag == "reap")
     fake.add("Producer", screen="idle composer")
     guardian_obj.tick(now=100.0)  # first sight: not yet idle
+    assert _nudges(fake) == []
     guardian_obj.tick(now=111.0)  # 11 s idle -> one nudge
+    assert len(_nudges(fake)) == 1
     guardian_obj.tick(now=112.0)  # inside the window -> no second
     assert len(_nudges(fake)) == 1
 
@@ -380,6 +547,30 @@ def test_seat_age_rotate_then_relaunch(workdir):
     assert not _closes(fake), "the old seat must not close in the same tick as the successor launch"
     guardian_obj.tick(now=130.0)  # successor is up and bootstrapped -> now the old tab closes
     assert [call[call.index("--terminal") + 1] for call in _closes(fake)] == [old]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_rotate_archives_only_after_proof_before_successor(workdir, monkeypatch, fail):
+    import handover_rotate
+    seat, fake, _ = harness(workdir, make_config(seat_max_hours=3 / 3600.0))
+    fake.add("Producer", screen="idle composer")
+    calls = []
+
+    def archive(repo):
+        calls.append((repo, len(_creates(fake))))
+        if fail:
+            raise RuntimeError("archive dirty")
+        return "rotated"
+
+    monkeypatch.setattr(handover_rotate, "auto_rotate", archive)
+    seat.tick(now=100.0)
+    seat.tick(now=105.0)
+    seat.tick(now=107.0)
+    assert calls == []
+    write_handover(seat, 110.0)
+    seat.tick(now=120.0)
+    assert calls == [(seat.project, 0)]
+    assert _creates(fake)
 
 
 def test_autonomy_off_with_a_producer_present_does_nothing(workdir):
@@ -490,6 +681,11 @@ def test_pool_hold_does_not_hide_an_idle_awake_worker(workdir):
     assert len(_nudges(fake)) == 1
 
 
+def load_verdict(live=None, block=(), pressure=False):
+    """The real `guardian.LoadVerdict`, open unless a test shuts it: the one place a fake verdict is built."""
+    return guardian.LoadVerdict(block=list(block), pressure=pressure)
+
+
 
 def Verdict(busy: bool, block=None):
     """A real LoadVerdict: busy exactly when it has a reason."""
@@ -536,7 +732,7 @@ def test_a_ready_row_launches_while_the_producer_rotates(workdir, monkeypatch):
     guardian_obj, fake, tasks, launched = _queue_harness(
         workdir, monkeypatch, roster=[Seat("terra", "Terra", 1)], seat_max_hours=3 / 3600.0)
     fake.add("Producer", screen="idle composer")
-    guardian_obj.load_verdict = lambda live: Verdict(False)
+    guardian_obj.load_verdict = lambda live: load_verdict()
     _queue_rows(guardian_obj, [{"id": "next", "seat": "terra", "title": "Continuity after rotation"}])
     guardian_obj.tick(now=100.0)
     guardian_obj.tick(now=105.0)                     # seat age > 3.6 s -> ROTATE NOW
@@ -556,7 +752,7 @@ def test_a_lane_row_is_eligible_with_unread_mail_and_a_live_lead(workdir, monkey
     guardian_obj, fake, tasks, launched = _queue_harness(
         workdir, monkeypatch, roster=[Seat("terra", "Terra", 1), Seat("lead-design", "LeadD", 1)], leads=[lead])
     fake.add("Producer", screen="idle composer")
-    guardian_obj.load_verdict = lambda live: Verdict(False)
+    guardian_obj.load_verdict = lambda live: load_verdict()
     runtime = guardian_obj.runtime
     (runtime / "mailbox").mkdir(parents=True, exist_ok=True)
     (runtime / "mailbox" / "actionable.jsonl").write_text(
@@ -587,7 +783,7 @@ def test_the_lane_off_switch_holds_the_lead_row_and_passes_lane_rows_to_the_prod
     guardian_obj, fake, tasks, launched = _queue_harness(
         workdir, monkeypatch, roster=[Seat("terra", "Terra", 1), Seat("lead-design", "LeadD", 1)], leads=[lead])
     fake.add("Producer", screen="idle composer")
-    guardian_obj.load_verdict = lambda live: Verdict(False)
+    guardian_obj.load_verdict = lambda live: load_verdict()
     (guardian_obj.runtime / "leads.json").write_text(
         json.dumps({"enabled": True, "lanes": {"design": False}}), encoding="utf-8")
     _queue_rows(guardian_obj, [
@@ -604,7 +800,7 @@ def test_a_successor_lead_row_adopts_the_live_task_instead_of_minting_a_duplicat
     guardian_obj, fake, tasks, launched = _queue_harness(
         workdir, monkeypatch, roster=[Seat("lead-design", "LeadD", 1)], leads=[lead])
     fake.add("Producer", screen="idle composer")
-    guardian_obj.load_verdict = lambda live: Verdict(False)
+    guardian_obj.load_verdict = lambda live: load_verdict()
     _queue_rows(guardian_obj, [{"id": "ui-remainder", "seat": "lead-design",
                                 "title": "UI successor remainder"}])
     inherited = "task-inherited"
@@ -623,8 +819,8 @@ def test_a_mid_pass_admission_refusal_names_the_waiting_row_and_retries_it(workd
     guardian_obj, fake, tasks, launched = _queue_harness(
         workdir, monkeypatch, roster=[Seat("terra", "Terra", 1), Seat("sol", "Sol", 1)])
     fake.add("Producer", screen="idle composer")
-    gates = [Verdict(False), Verdict(True, ["workers 14/14"])]
-    guardian_obj.load_verdict = lambda live: gates.pop(0) if gates else Verdict(False)
+    gates = [load_verdict(), load_verdict(block=["workers 14/14"])]
+    guardian_obj.load_verdict = lambda live: gates.pop(0) if gates else load_verdict()
     _queue_rows(guardian_obj, [{"id": "first", "seat": "terra", "title": "First launch"},
                                {"id": "second", "seat": "sol", "title": "Second launch"}])
     guardian_obj.tick(now=100.0)
@@ -650,8 +846,26 @@ def test_a_mid_pass_admission_refusal_names_the_waiting_row_and_retries_it(workd
 def test_an_idle_nudge_names_a_seat_whose_queue_is_empty(workdir):
     guardian_obj, fake, _clock = harness(workdir, make_config(roster=[Seat("terra", "Terra", 1)]))
     fake.add("Producer", screen="idle composer")
-    guardian_obj.load_verdict = lambda live: Verdict(False)
+    guardian_obj.load_verdict = lambda live: load_verdict()
     guardian_obj.tick(now=100.0)
     guardian_obj.tick(now=111.0)
     nudges = _nudges(fake)
     assert nudges and "Queue EMPTY for: terra" in nudges[0]
+
+
+def test_rotation_on_clock_falls_on_local_boundaries(workdir):
+    import datetime as dt
+    seat, _fake, _ = harness(workdir, make_config(seat_max_hours=1.0))
+    def at(h, m):
+        return dt.datetime(2026, 12, 21, h, m).timestamp()
+    seat.config.rotate_on_clock = False
+    assert seat.rotation_due_at(at(9, 52)) == at(10, 52)
+    seat.config.rotate_on_clock = True
+    assert seat.rotation_due_at(at(9, 52)) == at(11, 0)
+    assert seat.rotation_due_at(at(10, 1)) == at(11, 0)
+    assert seat.rotation_due_at(at(10, 31)) == at(12, 0)
+    seat.config.seat_max_hours = 0.5
+    assert seat.rotation_due_at(at(10, 1)) == at(10, 30)
+    assert seat.rotation_due_at(at(10, 20)) == at(11, 0)
+    assert not seat.rotation_due(at(10, 1), at(10, 29))
+    assert seat.rotation_due(at(10, 1), at(10, 30))

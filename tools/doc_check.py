@@ -8,6 +8,7 @@ stalls on it. This reads the tracked Markdown pages and reports:
   * `python tools/<name>.py` that names a tool that is not in `tools/`;
   * a backticked repo path (`work/...`, `tools/...`, `.claude/...`, a root file) that does not exist
     (paths with placeholders such as `<topic>`, `*`, `YYYY`, `{...}` and `.runtime/` are skipped);
+  * a Markdown link whose file is not there;
   * `PAGE.md §Heading` / `PAGE.md «Heading»` pointers whose heading is not in that page;
   * (`--run-help`) a referenced tool whose `--help` does not exit 0.
 
@@ -20,10 +21,12 @@ historical) is not checked: history is allowed to name what is gone.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 import paths
 
@@ -31,25 +34,52 @@ ROOT = paths.PROJECT
 SKIP_PARTS = (".claude/skills/graphify/", "work/agents/reports/", ".runtime/", "tools/templates/")
 TOOL_RE = re.compile(r"python3?\s+(tools/[A-Za-z0-9_]+\.py)")
 TICK_RE = re.compile(r"`([^`\n]+)`")
+LINK_RE = re.compile(r"\]\(([^)#\s]+)(?:#[^)]*)?\)")
+FENCE_RE = re.compile(r"^```.*?^```", re.M | re.S)
 PATH_START = ("work/", "tools/", ".claude/", ".github/")
 ROOT_FILES = {"AGENTS.md", "README.md", "README.en.md", "INVENTORY.md", "CLAUDE.md", "LICENSE",
               "producer.toml", ".gitignore"}
 PLACEHOLDER = re.compile(r"[<>*{}…]|YYYY|\.\.\.|\bN\b|<n>|NNN")
 # Paths a tool writes at runtime and `.gitignore` excludes, so a fresh clone never carries them.
-RUNTIME_WRITTEN = {".claude/settings.local.json"}
-HEADING_PTR = re.compile(r"`?([A-Za-z0-9_./-]+\.md)`?\s*(?:§|«)\s*([^»`\n)]+?)\s*(?:»|`|\)|$|[.,;])")
+REPORTS = "work/agents/reports/"
+# Written by setup.py or by a tool the first time it is needed; a page may name them before they are there.
+RUNTIME_WRITTEN = {".claude/settings.local.json", "work/agents/knowledge/INDEX.md", "work/agents/registers/JOIN.md"}
+HEADING_PTR = re.compile(r"`?(?<![A-Za-z0-9_./-])([A-Za-z0-9_./-]+\.md)`?\s*(?:§|«)\s*([^»`\n)]+?)\s*(?:»|`|\)|$|[.,;])")
+
+
+PRUNE_DIRS = frozenset({".git", "node_modules", "__pycache__"})
+
+
+def ignored_dirs(root: Path) -> frozenset[str]:
+    """Folders git ignores in this tree, repo-relative. GIT_* of a calling hook must not point git at another repo."""
+    if not (root / ".git").exists():
+        return frozenset()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        done = subprocess.run(["git", "-C", str(root), "ls-files", "--others", "--ignored", "--exclude-standard",
+                               "--directory", "-z"], capture_output=True, text=True, timeout=60, encoding="utf-8",
+                              errors="replace", env=env)
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    if done.returncode != 0:
+        return frozenset()
+    # `-z`: a NUL-separated path as it is on disk, without the quoting a non-ASCII name gets otherwise.
+    return frozenset(item.rstrip("/") for item in done.stdout.split("\0") if item.endswith("/"))
 
 
 def markdown_pages(root: Path = ROOT) -> list[Path]:
+    """Every page this project owns; a folder git ignores (a vendored tool, a build) is never entered."""
+    ignored = ignored_dirs(root)
     pages = []
-    for path in sorted(root.rglob("*.md")):
-        rel = path.relative_to(root).as_posix()
-        if any(part in rel + ("/" if path.is_dir() else "") for part in SKIP_PARTS):
-            continue
-        if any(seg in (".git", "node_modules", "__pycache__") for seg in path.parts):
-            continue
-        pages.append(path)
-    return pages
+    for dirpath, dirnames, filenames in os.walk(root):
+        reldir = Path(dirpath).relative_to(root).as_posix()
+        dirnames[:] = [name for name in dirnames if name not in PRUNE_DIRS
+                       and f"{reldir}/{name}".removeprefix("./") not in ignored]
+        for name in filenames:
+            path = Path(dirpath) / name
+            if name.endswith(".md") and not any(part in path.relative_to(root).as_posix() for part in SKIP_PARTS):
+                pages.append(path)
+    return sorted(pages)
 
 
 def headings(page: Path) -> list[str]:
@@ -104,8 +134,27 @@ def find_page(name: str, root: Path) -> Path | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def left_reports(root: Path) -> frozenset[str] | None:
+    """Reports that have left the tree and that `tools/report_read.py` still finds; None = a shallow clone cannot tell."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+    def git(*args: str) -> str:
+        done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", env=env)
+        return done.stdout if done.returncode == 0 else ""
+
+    if not (root / ".git").exists():
+        return frozenset()
+    if git("rev-parse", "--is-shallow-repository").strip() == "true":
+        return None
+    return frozenset(git("log", "--all", "--no-renames", "--diff-filter=D", "--name-only", "--format=", "-z", "--",
+                         REPORTS).split("\0"))
+
+
 def check(root: Path = ROOT, run_help: bool = False) -> list[str]:
     problems: list[str] = []
+    left: frozenset[str] | None = frozenset()
+    asked = False
     tools_seen: set[str] = set()
     for page in markdown_pages(root):
         rel = page.relative_to(root).as_posix()
@@ -124,8 +173,19 @@ def check(root: Path = ROOT, run_help: bool = False) -> list[str]:
             if PLACEHOLDER.search(candidate) or candidate in RUNTIME_WRITTEN:
                 continue
             target = root / candidate.rstrip("/")
+            if not target.exists() and candidate.startswith(REPORTS):
+                if not asked:
+                    left, asked = left_reports(root), True
+                if left is None or candidate in left:
+                    continue
             if not target.exists() and not alias_exists(candidate, root):
                 problems.append(f"{rel}: names `{candidate}` which does not exist")
+        for match in LINK_RE.finditer(FENCE_RE.sub("", text)):
+            link = unquote(match.group(1))
+            if "://" in link or link.startswith(("mailto:", "/")) or PLACEHOLDER.search(link):
+                continue
+            if not (page.parent / link).exists():      # a link is opened, so the other language's page does not count
+                problems.append(f"{rel}: links to {link} which does not exist")
         for match in HEADING_PTR.finditer(text):
             name, wanted = match.group(1), match.group(2).strip().lower()
             target = find_page(name, root)

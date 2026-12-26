@@ -22,13 +22,19 @@ session is the Producer pane the Guardian bound (`ORCA_TERMINAL_HANDLE` equals t
 handle), and the Run mailbox has actionable messages after the cursor. It then asks the
 Producer to handle them first. It never invents work: an empty queue, no autonomy, an unknown
 pane or an unreadable file all let the turn end. After `MAX_BLOCKS` blocks for the same
-mailbox state it lets go and records the incident, so it cannot loop."""
+mailbox state it lets go and records the incident, so it cannot loop.
+
+turn stamps (`.runtime/turns/<handle>.json`, the bound Producer's tab only)
+owner-message also writes when the owner last wrote (`ownerAt`): the Guardian types no nudge into that tab for
+`OWNER_QUIET_SECONDS` after it. Every prompt opens the turn of its session (`open`), the Stop hook closes it: the
+Guardian does not close a rotated Producer tab over an open turn."""
 from __future__ import annotations
 
 import json
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -59,6 +65,10 @@ AUTOMATION_PREFIXES = (
     "<system-reminder>",
     "<task-notification>",
 )
+
+
+def epoch() -> float:
+    return time.time()
 
 
 def now() -> str:
@@ -163,8 +173,92 @@ def append_owner_message(prompt: str, session: str = "", page: Path | None = Non
 
 
 
+# ------------------------------------------------------------------ turn stamps
+TURNS_DIR = "turns"
+OWNER_QUIET_SECONDS = 600.0  # no Guardian nudge into a tab this long after the owner wrote there
+TURN_STALE_SECONDS = 3600.0  # a prompt with no Stop for this long proves nothing: Esc ends a turn without the Stop hook
+# What the Guardian itself types, beside AUTOMATION_PREFIXES and MACHINE_PROMPTS. A long text arrives wrapped in a
+# `<pasted_content>` tag, so the wrapper is taken off before the comparison.
+GUARDIAN_PROMPTS = ("GUARDIAN", "BACKUP", "continue \u2014 the limit reset", "/remote-control")
+
+
+def typed_by_machine(prompt: str) -> bool:
+    """True when the prompt is a Guardian, Orca or hook text, bare or inside a pasted-content wrapper."""
+    whole = prompt.strip()
+    bare = re.sub(r"^(<[^>]+>\s*)+", "", whole)
+    return any(is_automation(text) or text.startswith(MACHINE_PROMPTS + GUARDIAN_PROMPTS) for text in (whole, bare))
+
+
+def turn_stamp_file(runtime: Path, handle: str) -> Path | None:
+    """The stamp file of one tab; None for a handle that is not a plain name."""
+    name = str(handle or "")
+    return Path(runtime) / TURNS_DIR / f"{name}.json" if re.fullmatch(r"[A-Za-z0-9_-]+", name) else None
+
+
+def _seconds(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def owner_wrote_recently(runtime: Path, handle: str, at: float) -> bool:
+    """True within `OWNER_QUIET_SECONDS` of the owner's last message in this tab; False for a missing or odd stamp."""
+    path = turn_stamp_file(runtime, handle)
+    wrote = _seconds(_json(path).get("ownerAt")) if path else None
+    return wrote is not None and abs(at - wrote) < OWNER_QUIET_SECONDS
+
+
+def _open_turns(stamp: dict, at: float) -> dict[str, float]:
+    """`{session: when its prompt was submitted}` of the turns with no Stop yet, stale and odd entries left out."""
+    found = stamp.get("open")
+    turns = {str(name): _seconds(since) for name, since in found.items()} if isinstance(found, dict) else {}
+    return {name: since for name, since in turns.items() if since is not None and abs(at - since) < TURN_STALE_SECONDS}
+
+
+def turn_open(runtime: Path, handle: str, at: float) -> bool:
+    """True while a prompt submitted in this tab has no Stop after it; False for a missing, odd or stale stamp."""
+    path = turn_stamp_file(runtime, handle)
+    return bool(path and _open_turns(_json(path), at))
+
+
+def _my_turn_stamp() -> Path | None:
+    """This tab's stamp file, for the bound Producer (or a tab that was one: it already has a file). None elsewhere."""
+    mine = str(os.environ.get("ORCA_TERMINAL_HANDLE") or "")
+    path = turn_stamp_file(paths.RUNTIME, mine)
+    return path if path and (mine == producer_handle() or path.exists()) else None
+
+
+def stamp_prompt(payload: dict) -> None:
+    """A prompt opens this tab's turn; the owner's own also starts the quiet time. Never raises: no stamp = as before."""
+    try:
+        path = _my_turn_stamp()
+        if path is None:
+            return
+        stamp, at, prompt = _json(path), epoch(), str(payload.get("prompt") or "")
+        # Per session: a command of this seat may run its own `claude -p`, which inherits the terminal handle.
+        stamp["open"] = {**_open_turns(stamp, at), str(payload.get("session_id") or ""): at}
+        if prompt.strip() and not typed_by_machine(prompt):
+            stamp["ownerAt"] = at
+        state_io.save_json(path, stamp)
+    except Exception as exc:  # noqa: BLE001 - fail open
+        record("turn-stamp", False, f"{type(exc).__name__}: {exc}")
+
+
+def stamp_stop(payload: dict) -> None:
+    """The turn of this session is over. Never raises."""
+    try:
+        path = _my_turn_stamp()
+        if path is None:
+            return
+        stamp = _json(path)
+        stamp["open"] = _open_turns(stamp, epoch())
+        stamp["open"].pop(str(payload.get("session_id") or ""), None)
+        state_io.save_json(path, stamp)
+    except Exception as exc:  # noqa: BLE001 - fail open
+        record("turn-stamp", False, f"{type(exc).__name__}: {exc}")
+
+
 def command_owner_message() -> int:
     payload = read_payload()
+    stamp_prompt(payload)  # first: the Guardian may be about to type into this very tab
     try:
         written = append_owner_message(str(payload.get("prompt") or ""), str(payload.get("session_id") or ""))
         record("owner-message", True, "written" if written else "skipped")
@@ -283,6 +377,7 @@ def command_stop_guard() -> int:
         pass
     except Exception as exc:  # noqa: BLE001 - the feed must never touch the guard
         record("owner-feed", False, f"{type(exc).__name__}: {exc}")
+    decision = None
     try:
         decision = guard_decision(payload)
         record("stop-guard", True, "blocked" if decision else "allowed")
@@ -290,6 +385,8 @@ def command_stop_guard() -> int:
             print(json.dumps(decision, ensure_ascii=False))
     except Exception as exc:  # noqa: BLE001 - fail open: never trap the agent
         record("stop-guard", False, f"{type(exc).__name__}: {exc}")
+    if not decision:  # a blocked stop is not the end of the turn
+        stamp_stop(payload)
     return 0
 
 

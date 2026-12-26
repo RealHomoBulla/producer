@@ -13,10 +13,10 @@ files, `unittest discover`, and any headless browser a Python or Node process st
 `NODE_OPTIONS=--require heavy_gate.cjs` gates every Node process, `PYTHONPATH` loads `sitecustomize.py` into every
 Python. `python3 tools/worker.py heavy -- COMMAND` stays as the explicit road for anything else.
 
-**Re-entry.** A process inside a held slot (itself or an ancestor holds it, or `HR_HEAVY_HELD` names a pid that still
+**Re-entry.** A process inside a held slot (itself or an ancestor holds it, or `PRODUCER_HEAVY_HELD` names a pid that still
 holds one) takes no second slot, so a suite that starts vitest or a browser never waits for itself.
 
-`HR_HEAVY_DIR` moves the slot folder (tests). `HR_HEAVY_GATE=off` switches the automatic gate off (tests of the gate's
+`PRODUCER_HEAVY_DIR` moves the slot folder (tests). `PRODUCER_HEAVY_GATE=off` switches the automatic gate off (tests of the gate's
 own callers, a person debugging it). Windows: no gate. Stdlib only."""
 from __future__ import annotations
 
@@ -43,9 +43,9 @@ POLL_SECONDS = 0.5
 KEEP_SECONDS = 0.5            # how often a keeper looks; it only ever sleeps between looks
 LOCK_FD_FLOOR = 200           # the held lock moves up here: a shell script's own `exec 3>` must not close it
 SAY_SECONDS = 30.0
-DIR_ENV = "HR_HEAVY_DIR"
-HELD_ENV = "HR_HEAVY_HELD"
-OFF_ENV = "HR_HEAVY_GATE"
+DIR_ENV = "PRODUCER_HEAVY_DIR"
+HELD_ENV = "PRODUCER_HEAVY_HELD"
+OFF_ENV = "PRODUCER_HEAVY_GATE"
 DEFAULT_DIR = "~/.cache/producer-suite/heavy"
 QUEUE = "queue"
 
@@ -244,6 +244,27 @@ def slot_dir(directory: str | os.PathLike | None = None) -> str:
     return os.path.expanduser(str(directory or os.environ.get(DIR_ENV) or DEFAULT_DIR))
 
 
+def owner_id(env=None, cwd: str | os.PathLike | None = None) -> str:
+    r"""Who started this run: the Orca task, else the lane (terminal handle), else the worktree path."""
+    env = os.environ if env is None else env
+    task = str(env.get("ORCA_TASK_ID") or "").strip()
+    if task:
+        return "task:" + task
+    handle = str(env.get("ORCA_TERMINAL_HANDLE") or "").strip()
+    if handle:
+        return "lane:" + handle
+    try:
+        here = os.path.realpath(str(cwd) if cwd is not None else os.getcwd())
+    except OSError:
+        here = ""
+    folder = here
+    while folder and folder != os.path.dirname(folder):
+        if os.path.exists(os.path.join(folder, ".git")):
+            return "worktree:" + folder
+        folder = os.path.dirname(folder)
+    return "worktree:" + (here or "?")
+
+
 def disabled() -> bool:
     return fcntl is None or os.environ.get(OFF_ENV, "").strip().lower() == "off"
 
@@ -334,10 +355,10 @@ PRIORITY_MARK = "!"               # sorts before the digits of an ordinary ticke
 
 
 def priority(label: str, directory: str | os.PathLike | None = None) -> bool:
-    r"""`HR_HEAVY_PRIORITY=1` in the run's environment, or any `match` substring of `<slot dir>/priority.json` found in the
+    r"""`PRODUCER_HEAVY_PRIORITY=1` in the run's environment, or any `match` substring of `<slot dir>/priority.json` found in the
     run's label (its cwd for a Node run), its working directory or its `ORCA_TERMINAL_HANDLE`. Among first-in-line runs
     the order stays first come, first served; a run already waiting keeps its place."""
-    if os.environ.get("HR_HEAVY_PRIORITY", "").strip().lower() in ("1", "on", "yes", "true"):
+    if os.environ.get("PRODUCER_HEAVY_PRIORITY", "").strip().lower() in ("1", "on", "yes", "true"):
         return True
     try:
         with open(os.path.join(slot_dir(directory), PRIORITY_FILE), encoding="utf-8") as handle:
@@ -352,23 +373,76 @@ def priority(label: str, directory: str | os.PathLike | None = None) -> bool:
     return any(m in seen for m in match)
 
 
-def _ticket(directory: str, first: bool = False) -> tuple[str, int]:
+def owner_limit(owner: str, directory: str | os.PathLike | None = None) -> int:
+    try:
+        with open(os.path.join(slot_dir(directory), PRIORITY_FILE), encoding="utf-8") as handle:
+            wide = json.load(handle).get("wide") or {}
+        return max([1] + [int(n) for part, n in wide.items() if str(part).strip() and str(part) in owner])
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 1
+
+
+META_DIR = ".owners"              # ticket metadata (owner, command, since) beside the queue, hidden from waiting()
+
+
+def _meta_path(directory: str, name: str) -> str:
+    return os.path.join(directory, QUEUE, META_DIR, os.path.basename(name))
+
+
+def _write_meta(directory: str, name: str, meta: dict) -> None:
+    """Best effort: a missing meta only makes the ticket's owner unknown, never blocks the line."""
+    folder = os.path.join(directory, QUEUE, META_DIR)
+    try:
+        if os.path.islink(folder):
+            os.unlink(folder)
+        os.makedirs(folder, exist_ok=True)
+        path = _meta_path(directory, name)
+        if os.path.islink(path):
+            return
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | NOFOLLOW, 0o600)
+        try:
+            os.write(fd, json.dumps(meta).encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _read_meta(directory: str, name: str) -> dict:
+    try:
+        with open(_meta_path(directory, name), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _drop_meta(directory: str, name: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(_meta_path(directory, name))
+
+
+def _ticket(directory: str, first: bool = False, since: int | None = None, owner: str = "",
+            label: str = "") -> tuple[str, int]:
     queue = os.path.join(directory, QUEUE)
     if os.path.islink(queue):
         os.unlink(queue)              # the link only, never what it points at
     os.makedirs(queue, exist_ok=True)
-    name = f"{PRIORITY_MARK if first else ''}{time.time_ns():020d}-{os.getpid()}"
+    stamp = since or time.time_ns()
+    name = f"{PRIORITY_MARK if first else ''}{stamp:020d}-{os.getpid()}"
     temporary, final = os.path.join(queue, "." + name), os.path.join(queue, name)
     fd = _try_lock(temporary)
     if fd is None:
         raise OSError(errno.ELOOP, "a link stands where this ticket goes", temporary)
     os.rename(temporary, final)       # the ticket appears already locked: nobody can mistake it for a dead one
+    _write_meta(directory, name, {"owner": owner, "what": label, "since": stamp, "first": bool(first)})
     return final, fd
 
 
 def waiting(directory: str | os.PathLike | None = None, before: str | None = None) -> list[str]:
     """Live tickets in order (those ahead of ``before``); a ticket whose owner died is removed."""
-    queue = os.path.join(slot_dir(directory), QUEUE)
+    directory = slot_dir(directory)
+    queue = os.path.join(directory, QUEUE)
     by_fd = os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd
     try:
         qfd = os.open(queue, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | NOFOLLOW) if by_fd else None
@@ -392,12 +466,73 @@ def waiting(directory: str | os.PathLike | None = None, before: str | None = Non
             else:
                 with contextlib.suppress(OSError):
                     os.unlink(name if qfd is not None else path, dir_fd=qfd)
+                _drop_meta(directory, name)
             finally:
                 os.close(fd)
     finally:
         if qfd is not None:
             os.close(qfd)
     return live
+
+
+def line_entries(directory: str | os.PathLike | None = None) -> list[dict]:
+    directory = slot_dir(directory)
+    entries = []
+    for path in waiting(directory):
+        name = os.path.basename(path)
+        meta = _read_meta(directory, name)
+        first = name.startswith(PRIORITY_MARK)
+        core = name[1:] if first else name
+        stamp, _, pid_word = core.partition("-")
+        try:
+            waiting_since = int(meta.get("since") or stamp)
+        except (TypeError, ValueError):
+            waiting_since = 0
+        try:
+            pid = int(pid_word)
+        except ValueError:
+            pid = 0
+        entries.append({"path": path, "pid": pid, "owner": str(meta.get("owner") or ""),
+                        "command": str(meta.get("what") or ""), "since": waiting_since, "first": first})
+    entries.sort(key=lambda e: (0 if e["first"] else 1, e["since"], e["pid"]))
+    return entries
+
+
+def _line_rank(directory: str, ticket: str, me: str, live_holders: list[dict]) -> tuple[int | None, int, bool]:
+    """(our place among eligible runs, eligible runs ahead, blocked by our own owner).
+
+    A ticket is skipped while its owner has as many slots and earlier live tickets as it may hold (`owner_limit`, 1 for
+    nearly everyone): it keeps its place in the queue (the ticket stays, with its arrival time) but others pass it (its
+    place is not counted ahead of them)."""
+    taken: dict[str, int] = {}
+    for holder in live_holders:
+        if holder.get("owner"):
+            taken[str(holder["owner"])] = taken.get(str(holder["owner"]), 0) + 1
+    limits: dict[str, int] = {}
+
+    def full(key: str) -> bool:
+        if key not in taken:
+            return False
+        if key not in limits:
+            limits[key] = owner_limit(key, directory)
+        return taken[key] >= limits[key]
+
+    eligible = 0
+    name = os.path.basename(ticket)
+    for entry in line_entries(directory):
+        entry_name = os.path.basename(entry["path"])
+        key = entry["owner"] or ("anon:" + entry_name)
+        if entry_name == name:
+            if full(key):
+                return None, eligible, True
+            return eligible + 1, eligible, False
+        if full(key):
+            continue
+        taken[key] = taken.get(key, 0) + 1
+        eligible += 1
+    if full(me):
+        return None, eligible, True
+    return eligible + 1, eligible, False
 
 
 def _say(text: str) -> None:
@@ -414,23 +549,25 @@ def _vanished(fd: int) -> bool:
 
 
 def acquire(label: str, *, directory: str | os.PathLike | None = None, wait: bool = True, pid: int | None = None,
-            alive=None, on_wait=None) -> int | None:
-    """Lock one slot and return its fd (close it to free the slot). Waits in line; None when ``alive()`` turns false
-    or the slot folder vanishes."""
+            alive=None, on_wait=None, since: int | None = None, owner: str | None = None) -> int | None:
+    r"""Lock one slot and return its fd (close it to free the slot)."""
     directory = slot_dir(directory)
     os.makedirs(directory, exist_ok=True)
-    ticket, ticket_fd = _ticket(directory, priority(label, directory))
-    told = 0.0
+    me = owner if owner is not None else owner_id()
+    ticket, ticket_fd = _ticket(directory, priority(label, directory), since, owner=me, label=label)
+    told: float | None = None
+    ahead = 0
     try:
         while True:
             if (alive is not None and not alive()) or _vanished(ticket_fd):
                 return None
             try:
-                held = {h["slot"] for h in holders(directory)}
+                live_holders = holders(directory)
+                held = {h["slot"] for h in live_holders}
                 count = slot_count(directory)
                 free = [i for i in range(count) if i not in held][:max(0, count - len(held))]
-                ahead = len(waiting(directory, before=ticket))
-                if ahead < len(free):
+                rank, ahead, blocked_owner = _line_rank(directory, ticket, me, live_holders)
+                if rank is not None and rank <= len(free):
                     for index in free:
                         fd = _try_lock(_slot_path(directory, index))
                         if fd is None:
@@ -438,9 +575,9 @@ def acquire(label: str, *, directory: str | os.PathLike | None = None, wait: boo
                         high = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, LOCK_FD_FLOOR)  # the same open file, same lock
                         os.close(fd)
                         record = {"pid": pid or os.getpid(), "what": label, "since": time.time(),
-                                  "handle": os.environ.get("ORCA_TERMINAL_HANDLE", "")}
+                                  "handle": os.environ.get("ORCA_TERMINAL_HANDLE", ""), "owner": me}
                         _write_record(high, record)
-                        if told:
+                        if told is not None:
                             _say(f"heavy: slot {index} is free now, starting: {label}")
                         return high
             except FileNotFoundError:
@@ -449,9 +586,11 @@ def acquire(label: str, *, directory: str | os.PathLike | None = None, wait: boo
                 raise
             busy = "; ".join(f"pid {h.get('pid', '?')} {h.get('what', '?')}" for h in holders(directory))
             if not wait:
+                if blocked_owner:
+                    raise Busy(f"the same owner ({me}) already holds a heavy slot or waits ahead")
                 raise Busy(f"both heavy slots are taken ({busy})" if busy else "others wait in line for the heavy slots")
             now = time.monotonic()
-            if now - told >= SAY_SECONDS:
+            if told is None or now - told >= SAY_SECONDS:
                 told = now
                 _say(f"heavy: waiting in line ({ahead} ahead; {slot_count(directory)} runs at a time; busy: {busy or '-'}). "
                      f"Not an error: leave it running. [{label}]")
@@ -461,6 +600,7 @@ def acquire(label: str, *, directory: str | os.PathLike | None = None, wait: boo
     finally:
         with contextlib.suppress(OSError):
             os.unlink(ticket)
+        _drop_meta(directory, os.path.basename(ticket))
         os.close(ticket_fd)
 
 
@@ -494,13 +634,14 @@ class Held:
 
 
 @contextlib.contextmanager
-def slot(label: str, *, directory: str | os.PathLike | None = None, wait: bool = True, on_wait=None):
+def slot(label: str, *, directory: str | os.PathLike | None = None, wait: bool = True, on_wait=None,
+         since: int | None = None, owner: str | None = None):
     """Hold one heavy slot around a block; run the command with the yielded ``Held.call``. Already inside a slot (or
     no gate here): yields a ``Held`` without one."""
     if fcntl is None or inside(directory=directory):
         yield Held(None)
         return
-    fd = acquire(label, directory=directory, wait=wait, on_wait=on_wait)
+    fd = acquire(label, directory=directory, wait=wait, on_wait=on_wait, since=since, owner=owner)
     if fd is None:
         raise Gone(f"the slot folder {slot_dir(directory)} vanished while waiting; nothing was started")
     before = {key: os.environ.get(key) for key in (HELD_ENV, DIR_ENV)}
@@ -630,7 +771,8 @@ def acquire_for(owner: int, request: dict, reply_fd: int = 1) -> int:
     if not fields:
         return 0
     start = fields[19]
-    fd = acquire(f"{why} · {request.get('cwd') or ''}", pid=owner, alive=lambda: _alive(owner, start))
+    fd = acquire(f"{why} · {request.get('cwd') or ''}", pid=owner, alive=lambda: _alive(owner, start),
+                 owner=owner_id(cwd=request.get("cwd") or None))
     if fd is None:
         return 0
     directory = os.path.dirname(os.readlink(f"/proc/self/fd/{fd}"))
@@ -677,7 +819,7 @@ def _safe_kill():
     if _SAFE_KILL is None:
         import importlib.util
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "safe_kill.py")
-        spec = importlib.util.spec_from_file_location("hr_heavy_safe_kill", path)
+        spec = importlib.util.spec_from_file_location("producer_heavy_safe_kill", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         _SAFE_KILL = module

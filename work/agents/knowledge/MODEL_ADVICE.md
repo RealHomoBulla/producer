@@ -1,142 +1,87 @@
-# Model advice — what we measured, who fits which job
+# Models: which one for which work, and how to measure a new one
 
-**Our measured experience, as of 2026-10. Re-probe before you rely on any line here** — access,
-limits and quality change weekly, and a route that was dead yesterday can be alive today (law 4).
-This page answers two questions: *which model do I give this job to?* and *where do I buy more
-usage when a window runs out?* Pricing below is the published list price; quota readings are
-snapshots, never a promise.
+One team's measurements, September to December 2026, in one project. Samples are small unless a number says otherwise, and models change
+every few weeks: a line without a fresh probe is history, not advice. Launch lines and probes: [ROUTING](../orca/ROUTING.md).
+What a seat burns: [USAGE](../../../docs/playbook/USAGE.md).
 
-Sources: `work/agents/orca/ROUTING.md` (this skeleton) and the author's measurement notes from the large project where this
-process was developed (calibration tables, roster rulings, routing incidents, 2026-08…10).
+## Which model for which work
 
-## Quick table
+| work | first choice | why, in one figure |
+|---|---|---|
+| Producer | Claude Opus, medium or high | holds a large plan together; effort made no difference to its cost |
+| a repair with a clear failing test, a new function | Claude Opus, medium | half of its finished work was joined as it was, the same share as on high effort, which cost a third more |
+| a tangled join, a release | Claude Opus, high | chosen by experience; never compared on the same task |
+| reading a whole area before a release | Opus medium; a team of helpers for the largest | the team found 14 faults where the highest effort alone found 3, at four times the price |
+| many small, clear tasks | DeepSeek Flash, high effort | 10 of 12 small tasks right; the highest effort got 7 of 12 |
+| a second reader | another family than the writer | on 788 items two families raised 120 and 26 objections, 12 the same |
+| lists, searches, format work | the cheapest seat that answers | nothing to judge, everything to check by command |
+| facts | none | a model without the source open is wrong often; give it the source |
 
-| model / route | good at | verdict | cost |
+## What we measured
+
+**Building, six small engineering tasks, 26 November.** The quality gaps were inside the noise; time and price were not.
+
+| model, effort | solved | median time | hidden faults found in two reviews |
 |---|---|---|---|
-| Claude Opus 5.5 | synthesis, code, design; the Producer | **Producer**, Worker (code/design) | subscription |
-| Claude Sonnet 5.5 | bounded implementation, cross-checks, blitz | **Worker**, Producer (one subscription) | subscription |
-| Claude Haiku 4.5 | cheap light work | Worker (light) | subscription |
-| Codex Luna Max | commit gate + general Worker | **reviewer/gate**, Worker | subscription |
-| Codex Sol 6.1 | demanding set-piece work | Worker (owner-named only), medium | subscription |
-| DeepSeek 4.1 Flash on OpenCode Go | bulk evidence + implementation | **Worker (bulk)**, gate reviewer | usage / monthly |
-| DeepSeek 4.1 Flash on OpenRouter | bounded work, balance-metered | Worker | per-token, per-key cap |
-| Space Bunny (free) | report-only, bytecode, small code+test | **Worker (free)**, second reviewer | free |
-| Muse 1.3 contributor (free) | reviews | reviewer | free |
-| MiMo 2.6 flash (free) | reviews | reviewer | free |
-| AGY / Gemini 3.8 Flash High | lookups, surface sweeps, images | mechanical only, **never a reviewer** | free-ish, no meter |
-| Command Code | small shared budget | Worker only after a probe | small shared budget |
-| Astra, Fable | large planning (gated) | **per-request only** | expensive |
-| Kiro | — | **never** | — |
+| DeepSeek 4.1 Flash, medium | 4, then 5 of 6 | 609 s | 2 of 2 |
+| GPT-6 Luna, medium | 4, then 3 of 6 | 180 s | 0 of 2 |
+| GPT-6 Luna, highest | 3 of 6 | 1,190 s | 0 of 2 |
+| GPT Sol, Claude Opus 5.5, Claude Sonnet 5.5 | 4 of 6 each | – | – |
 
-## Subscription models
+**The same kind of tasks, 22 December, 70 runs.** DeepSeek at high effort 10 of 12, at the highest 7 of 12. Mistral 5 Flash 6 of 12 at high and
+8 of 10 at the highest, Nano 7 of 12 at both. For DeepSeek and Nano the highest effort bought nothing.
 
-### Claude Opus 5.5 — the default Producer
-- **Good at:** synthesis across many findings, real code and design work, holding a large plan together. The owner of the pack this was measured on twice said he was very happy with it as Producer and as a code/design Worker.
-- **Weak at:** burn rate. A full 5-hour window drops fast at `high`; the Claude *weekly* window is the scarce one, so keep it for the Producer and a few unique hard tasks.
-- **Cost / limits:** subscription; separate rolling 5-hour and weekly windows, shared with every other Claude seat on the account (Sonnet, Haiku, Fable). Effort changes the burn, not the meter shape.
-- **Verdict:** **Producer** (default), Worker on code/design. Worker and Producer default to **medium** effort; `high` only on the owner's word or an authorised depth gate.
+**Finished code read by an independent second reader, 22 and 23 December.** Joined as it was: Opus 5.6 medium 9 of 18, high 6 of 12, with a team of
+helpers 1 of 6 (its faults were small). Harder tasks may have gone to the higher effort, so this says "no gain seen", not "no gain".
 
-### Claude Sonnet 5.5 — the workhorse
-- **Good at:** bounded implementation, cross-checks, blitz work; also a fine Producer when there is only one subscription.
-- **Weak at:** sharing the same window as Opus — more Sonnet tabs do not add quota.
-- **Cost / limits:** subscription; same windows as Opus. Use the full model id; a bare `sonnet` alias can resolve to an older model.
-- **Verdict:** **Worker** (default), blitz Worker, or Producer in the one-subscription preset.
+**One serious fault planted in a review, 4 December.** Found and refused: Muse 1.3 (143 s), Qwen4 Max (170 s), MiMo 2.6 Flash
+(1,228 s). Named the fault and approved all the same: LongCat 2.5, GLM 5.4. Missed it: Kimi K3.1 Pro. One fault, one run each.
 
-### Claude Haiku 4.5 — the light seat
-- **Good at:** cheap light tasks beside a Sonnet/Opus seat.
-- **Verdict:** Worker (light). Same windows as the rest of the account.
+**Proofreading a small language, 15 to 19 December, 60 sentences, 40 with a planted fault.** Astra, Luna and Opus raised no
+false alarm.
 
-### Codex Luna Max (`gpt-6-luna`) — the commit gate
-- **Good at:** commit review / adversarial gate, and ordinary bounded Worker tasks. Codex is a different model family from Claude, so it catches what Claude misses.
-- **Weak at:** the Codex 5-hour window drains quickly, and it is shared with any Sol seat — a long Sol run can starve the gate.
-- **Cost / limits:** subscription (behaves like a 1× plan); separate 5-hour and weekly windows. Gate priority: keep one Luna-max gate running; do not grow Sol seats while the 5-hour window is tight.
-- **Verdict:** **reviewer/gate** + Worker. Review written by Luna is cross-checked by a non-Codex family.
+| model | found | note |
+|---|---|---|
+| GPT-6.3 Astra · GPT-6 Luna · Claude Opus 5.5 | 40 of 40 | |
+| Gemini 4 Hydrogen · Neon | 40 of 40 | |
+| Claude Sonnet 5.5 | 39 of 40 | |
+| DeepSeek 4.1 Flash · GLM 5.3 | 37 of 40 | DeepSeek missed only swapped accented letters: put a letter check beside it |
 
-### Codex Sol 6.1 (`gpt-6.1-sol`) — demanding work, by request
-- **Good at:** heavy set-piece work when the task really needs depth.
-- **Weak at:** eats the shared Codex 5-hour window; the account can reject it. `gpt-6-sol` (without `.1`) is **never** used — it is much weaker and burns the limit as fast.
-- **Cost / limits:** subscription, medium effort by default; `high` only on the owner's word. If the requested model is unavailable, do **not** silently substitute a neighbouring version or family — say so and ask.
-- **Verdict:** Worker, owner-named only.
+On whole records (two languages, a note, other right answers) the same skill fell apart: of 48 planted faults in 128 records
+Sonnet 5.5 found 17 and Haiku 5.5 13. **Test on the real shape of the work, not on a clean sentence.**
 
-## Pay-per-use and gateway models
+**Never measured by us:** Haiku 5.5 as a builder, GPT-6.3 Astra as Producer over a whole week, and whether the work of Opus 5.6 is
+better than that of 5.5.
 
-### DeepSeek 4.1 Flash on OpenCode Go — the bulk worker
-- **Good at:** bounded implementation and evidence work, in volume. The owner describes it as an excellent Worker.
-- **Weak at:** as a **native** OpenCode Producer its streaming output floods the chat and buries the owner's own messages. DeepSeek = **4.1 Flash only**; no `deepseek-v4-pro`.
-- **Cost / limits:** rolling 5-hour window plus a monthly ceiling; the 429 body names the limiting window (`5 hour` clears by itself, `monthly` waits for the month). Go's capacity is usually plentiful compared with Claude/Codex.
-- **Verdict:** **Worker (bulk)**; also a commit-gate reviewer (`commit_review.py open --reviewer deepseek`). Producer only through the Claude Code harness (`claude-opencode-go-deepseek` route), never native OpenCode, and only on the owner's direction.
+## What to watch for
 
-### DeepSeek 4.1 Flash on OpenRouter — standalone balance
-- **Good at:** bounded work when OpenCode Go is down. OpenRouter accepts the Anthropic protocol, so the Claude Code harness can point at it.
-- **Weak at:** per-key spending cap — check remaining credit first and stop at zero. There is no `openrouter` provider inside OpenCode itself.
-- **Cost / limits:** balance-based; `GET /api/v1/auth/key` gives `limit_remaining`.
-- **Verdict:** Worker; a separate account and balance from OpenCode Go.
+- **DeepSeek Flash** is weak at exact identifiers. Ask for the command beside each number and name.
+- **GPT Luna** is a cheap first reader. What it lets through is not proven sound: it raised 26 objections where another raised 120.
+- **Readers of very long texts**: one brought no answer for 22 of 48 portions. "Nothing found" is not a finding; ask each reader
+  for the places it looked at twice.
+- **Free models** may not commit, follow a wrong checker to the letter, stop in long loops, and vanish without notice. Give them the
+  weaker-seat lines in [DISPATCH](../orca/DISPATCH.md).
 
-### DeepSeek platform direct — separate balance
-- **Good at:** the same model on its own balance, as a fallback route.
-- **Weak at:** balance can reach zero (a `402 Insufficient Balance` is a real dead channel, not a probe bug); look-alike ids differ per provider.
-- **Verdict:** Worker / Producer fallback only after a live balance probe.
+## Measure a new model in an hour
 
-### Command Code — small shared budget
-- **Good at:** extra Worker capacity when alive.
-- **Weak at:** historically intermittent; a separate small shared budget, not interchangeable with OpenCode Go. Claude models must **never** run through this CLI.
-- **Verdict:** Worker only after a live probe. Treat as dead until a probe answers.
+1. **Take six finished tasks of your own**, small, with a test that was red before and green after. Not from the web: the model may know
+   those. Give the model the old state and the brief of that day, in a clean copy, with no word of the solution.
+2. **Plant faults for the reading test.** Twenty pieces of real work; in ten of them one fault each, of the kinds you really meet. Write the
+   list down first and keep it out of the folder.
+3. **Fix everything else:** the same program around the model, the same effort, the same time limit, one run at a time.
+4. **Count four things:** solved by YOUR test, faults found, right things called wrong, and minutes. Then the price of a *solved* task
+   from the vendor's page, with cached reading at its own price.
+5. **Put the model you use now beside it.** A number alone says nothing. A difference of one task in six is noise: run again before
+   you change a seat.
+6. **Give it one real, harmless task** and have another family read it. Then write the figure, the date, the model's exact name and the
+   effort into this page, and remove the line it replaces.
 
-## Free lanes (probe before every launch; limits are unpublished)
+Do not believe: a list on the web, one good answer, the model's own report about itself, or a name on a tab (read the model from the
+running program).
 
-Free endpoints publish no dependable quota count — a probe is the only proof. The free pool is per
-account/device, not per key. All down → re-probe hourly.
+## Ready sets
 
-### Space Bunny (`opencode/space-bunny-free`) — best free id
-- **Good at:** report-only work, evidence, bytecode reading, small code/test tasks; in a blind calibration it scored 23/25 claims with no invented identifiers.
-- **Weak at:** may not commit, can return a worker completion without the capability flag, bends data to satisfy a flawed checker, and stalls on long loops. Best free id, but not a judgement seat.
-- **Verdict:** **Worker (free)** and a *second* gate reviewer beside Luna. Judgement and pool/price writes stay on Opus.
-
-### Muse 1.3 contributor (free) and MiMo 2.6 flash (free)
-- **Good at:** commit-gate review (`--reviewer meta|mimo`).
-- **Weak at:** a MiMo tab was once seen to vanish leaving an orphan.
-- **Verdict:** **reviewer**; they only answer inside native OpenCode (`opencode run`), never through curl or the Claude harness (403 FreeTierError). Muse has no paid-benchmark price; report-only reviews.
-
-### Nemotron, big-pickle and the rest
-- `nemotron-3-ultra-free`, `big-pickle`, `muse-spark-1.2-contributor-free` **missed every known review defect** — mechanical listing only, never a reviewer. `ling` / `nemotron-lightning` are fast mechanical enumerators.
-
-### AGY / Gemini 3.8 Flash High — lookups only
-- **Good at:** fast lookups, surface sweeps, image generation.
-- **Weak at:** a measured commit-review sweep found issues in only 6/52 batches (12%); the owner ruled Gemini too weak for review. It has **no reliable quota meter**, and "the binary exists" is not "quota available".
-- **Verdict:** mechanical extraction / cross-checks only, **never a reviewer and never a source of facts**. AGY is not the separate `gemini` CLI.
-
-## Gated and banned
-
-- **Astra and Fable — per request only.** They are not ordinary Worker seats. The one standing exception: a genuinely large planning-shaped task that *corrects* other agents, limits read first, at most one such dispatch per ~2 hours. Astra is currently refused outright (too expensive). Fable burns the shared Claude 5-hour and weekly windows and has its own extra ceiling.
-- **Kiro — never**, in any role.
-- **Never substitute a model or family silently.** If the requested model is unavailable, say so and ask; a neighbouring version is worse than a seat down.
-
-## Where to get more usage — ranked by value for money
-
-1. **DeepSeek 4.1 Flash on OpenCode Go** — strong bulk Worker, generous rolling window, cheap per
-   use; run it through the Claude Code harness for a Producer, native OpenCode for a Worker.
-2. **Free OpenCode lanes (Space Bunny first, then Muse / MiMo)** — $0 and genuinely useful while the
-   free period lasts; probe first, expect them to vanish without warning, keep judgement work off them.
-3. **Claude Pro ($20) + OpenCode Go** — Claude for production and review, DeepSeek for the bulk; the
-   cheapest paid combination that still has two independent providers.
-4. **Codex Plus ($20)** — worth it mainly for the Luna-max commit gate and as a different family from
-   Claude; a Sol seat is a bonus, not the reason to buy it.
-5. **Claude Max ($100)** — buy it when Claude *is* the whole team (Producer + several seats on one
-   account); it raises the ceiling of the shared windows, not the number of windows.
-6. **OpenRouter / DeepSeek direct** — buy a small balance as a failover when you do not want a
-   second subscription; use the spend meter and stop at zero.
-7. **AGY / Gemini** — free-ish and fine for lookups and images; do not plan capacity around it, and
-   never route review or facts through it.
-
-## Pick a preset
-
-Ready-made route order + roster for each shape of account live in [`tools/presets.toml`](../../../tools/presets.toml):
-
-- `solo-claude` — one Claude subscription ($20 Pro); Producer Sonnet + Sonnet and Haiku Workers, alarm carries the night.
-- `claude-max-100` — our setup: Claude Max $100 (Producer Opus high, Sonnet Workers) + Codex Plus $20 (Luna gate / Sol by request) + OpenCode Go (DeepSeek bulk) + free Space Bunny / Muse / MiMo.
-- `claude-plus-go` — Claude Pro $20 + OpenCode Go: Claude produces and reviews, DeepSeek does the bulk.
-- `budget-free` — free OpenCode models + AGY only; honest about their limits.
-
-Apply one with `python tools/setup.py --preset <name>` (or copy the `producer_routes` / `roster`
-blocks into `producer.toml` by hand — they use the same keys the Guardian reads). After any change,
-probe the routes and read `python tools/usage.py` before you count a seat.
+`python tools/setup.py --list-presets` shows route orders and rosters for one subscription, for two providers and for free models only;
+`--preset <name>` writes one. One subscription is enough to start: a Producer and at most two Workers share its window. A second
+**family** is worth more than a second seat of the same one, because it reads what the first has written.
+Never put another model in silently when the wanted one is away: say so, and let the task wait or go to a named second choice.

@@ -9,7 +9,7 @@
 'use strict';
 
 (function install() {
-  if (process.platform === 'win32' || String(process.env.HR_HEAVY_GATE || '').toLowerCase() === 'off') return;
+  if (process.platform === 'win32' || String(process.env.PRODUCER_HEAVY_GATE || '').toLowerCase() === 'off') return;
   const path = require('path');
   const childProcess = require('child_process');
   const fs = require('fs');
@@ -44,7 +44,7 @@
       cwd: process.cwd() });
     if (got && Number.isInteger(got.exit)) process.exit(got.exit < 0 ? 128 - got.exit : got.exit);
     if (got) {
-      process.env.HR_HEAVY_HELD = String(process.pid);
+      process.env.PRODUCER_HEAVY_HELD = String(process.pid);
       process.once('exit', () => release(got));      /* never runs when this process is killed */
     }
   }
@@ -59,7 +59,7 @@
     const got = acquire({ kind: 'browser', argv: argv.map(String), cwd: process.cwd() });
     if (got) {
       kept = got;
-      process.env.HR_HEAVY_HELD = String(process.pid);
+      process.env.PRODUCER_HEAVY_HELD = String(process.pid);
     }
   }
 
@@ -73,7 +73,7 @@
     spawnSync('python3', [HEAVY, 'release', '--keeper', String(kept.keeper), '--for', String(process.pid)],
       { stdio: ['ignore', 'ignore', 'ignore'], encoding: 'utf8' });
     kept = null;
-    if (process.env.HR_HEAVY_HELD === String(process.pid)) delete process.env.HR_HEAVY_HELD;
+    if (process.env.PRODUCER_HEAVY_HELD === String(process.pid)) delete process.env.PRODUCER_HEAVY_HELD;
   }
 
   const proto = childProcess.ChildProcess && childProcess.ChildProcess.prototype;

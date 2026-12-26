@@ -788,18 +788,66 @@ def localize_owner_pages(root: Path, lang: str) -> list[str]:
     return notes
 
 
+PROMISES_PAGES = ("work/НЕВЫПОЛНЕННЫЕ_ОБЕЩАНИЯ.md", "work/PROMISES.md")
+DOC_ROOTS = ("AGENTS.md", "README.md", "CLAUDE.md", "docs", ".claude/skills", "work")
+
+
+def retarget_owner_links(root: Path, lang: str) -> list[str]:
+    """English mode: the handbook names the Russian owner pages; point it at the English ones that replaced them.
+
+    Only a page whose Russian file is gone and whose English file exists is renamed in the text, so an edited Russian page
+    keeps its links. Dated material (reports, the journal, archives) is left as it was written. Safe to run twice.
+    """
+    if lang != "en":
+        return []
+    root = Path(root)
+    pairs = [*SEED_PAGES, PROMISES_PAGES]
+    names = {Path(ru).name: Path(en).name for ru, en in pairs
+             if ru != en and not (root / ru).exists() and (root / en).exists()}
+    if not names:
+        return []
+    pattern = re.compile("|".join(re.escape(ru) for ru in names))
+    pages: list[Path] = []
+    for entry in DOC_ROOTS:
+        path = root / entry
+        pages += [path] if path.is_file() else sorted(path.rglob("*.md")) if path.is_dir() else []
+    notes = []
+    for page in pages:
+        rel = page.relative_to(root).as_posix()
+        if rel.startswith(("work/agents/reports/", "work/archive/")) or rel == "work/agents/WORKLOG.md":
+            continue
+        text = page.read_text(encoding="utf-8", errors="surrogateescape")
+        new, count = pattern.subn(lambda match: names[match.group(0)], text)
+        for en in names.values():     # «`work/BRIEF.md` (`BRIEF.md`)»: the bilingual aside now says the same name twice
+            same = rf"`(?:work/)?{re.escape(en)}`"
+            new = re.sub(rf"({same})(?: or {same}| \((?:English owner: )?{same}(?:, created by `[^`]*`)?\))", r"\1", new)
+        if count:
+            page.write_text(new, encoding="utf-8", errors="surrogateescape", newline="\n")
+            notes.append(f"{rel}: {count} owner-page name(s) now English")
+    return notes
+
+
 STARTER_SECTIONS = {
     "status": '# The status digest (keyword in OWNER_SHORTHANDS.md) runs this command for its progress block; "" = none.\n'
               '[status]\nprogress_command = ""\n',
     "day_batch": '# Optional day batch rhythm (tools/day_batch.py): roster seat names.\n'
                  '[day_batch]\njudge_seat = "sonnet"\nbuild_seats = ["deepseek"]\n',
+    "order": "# The caps of the daily order check (tools/order_check.py; why: docs/playbook/ORDER.md). Raise one when your\n"
+             "# project has outgrown it, not to silence it.\n"
+             "[order]\npage_lines = 300        # a knowledge page\nreport_lines = 120      # one report\n"
+             "handbook_kb = 32        # AGENTS.md: every seat reads it whole\nregister_kb = 64        # TODO, OPEN, REPORTS ...\n"
+             "attachment_kb = 400     # a picture or log beside a report\ngrace_days = 2          # a report may wait this long for its page\n"
+             "life_days = 30          # after that a placed report may leave (tools/report_life.py)\n"
+             'form_since = "{today}"   # reports from this day on have the form of work/agents/reports/README.md\n'
+             'reports_repo = ""       # a second repository for old reports; "" = the history of this one is enough\n',
 }
+ORDER_PAGES = {"INDEX.md": "work/agents/knowledge/INDEX.md", "example-area.md": "work/agents/knowledge/example-area.md"}
 
 
 def ensure_starter_pages(root: Path, lang: str) -> list[str]:
     """Create the state and owner pages the tools keep, only where missing; never overwrite."""
     root = Path(root)
-    promises = "work/PROMISES.md" if lang == "en" else "work/НЕВЫПОЛНЕННЫЕ_ОБЕЩАНИЯ.md"
+    promises = PROMISES_PAGES[lang == "en"]
     title = "# Open promises" if lang == "en" else "# Невыполненные обещания"
     pages = {
         promises: title + "\n",
@@ -808,9 +856,11 @@ def ensure_starter_pages(root: Path, lang: str) -> list[str]:
         "work/agents/state/leads/README.md": "# Lead state pages\n\nOne page per lane, rewritten in place by its lead.\n",
     }
     notes = []
-    other = root / "work/НЕВЫПОЛНЕННЫЕ_ОБЕЩАНИЯ.md"
+    other = root / PROMISES_PAGES[0]
     if lang == "en" and other.is_file() and other.read_text(encoding="utf-8").strip() == "# Невыполненные обещания":
         other.unlink()                                 # the untouched Russian seed
+    if not (root / ORDER_PAGES["INDEX.md"]).exists():        # the sample area only comes with a new index
+        pages |= {rel: (TEMPLATES / "order" / name).read_text(encoding="utf-8") for name, rel in ORDER_PAGES.items()}
     for rel, text in pages.items():
         path = root / rel
         if not path.exists():
@@ -826,6 +876,7 @@ def ensure_starter_sections(path: Path) -> list[str]:
     missing = [name for name in STARTER_SECTIONS if not re.search(rf"^\[{name}\]", text, re.M)]
     if missing:
         text = text.rstrip("\n") + "\n\n" + "\n".join(STARTER_SECTIONS[name] for name in missing)
+        text = text.replace('form_since = "{today}"', f'form_since = "{datetime.now():%Y-%m-%d}"')
         Path(path).write_text(text, encoding="utf-8", newline="\n")
     return [f"added [{name}] to producer.toml" for name in missing]
 
@@ -1117,6 +1168,8 @@ def run_setup(
         out(f"Owner page: {note}")
     for note in ensure_starter_pages(root, lang) + ensure_starter_sections(config_path):
         out(note)
+    for note in retarget_owner_links(root, lang):
+        out(f"Links: {note}")
     if git_init and ensure_git_repo(root):
         out("Initialized a git repository (git init).")
     for line in fix_template_remote(root, re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "my-project"):

@@ -13,8 +13,10 @@ what it commits):
   2. Empty `product_globs` (the default) means the gate is OFF and nothing is refused.
 
 Commands:
-  knowledge_gate.py install          write .git/hooks/commit-msg (idempotent): this gate, then the
-                                     commit-review authorship check (agent commits need a trailer)
+  knowledge_gate.py install          write the git hooks (idempotent). commit-msg: this gate, the commit-review
+                                     authorship check, the message guard (tools/commit_msg_guard.py).
+                                     pre-commit, prepare-commit-msg, post-commit, post-merge: one commit at a
+                                     time (tools/commit_mutex.py). A hook of your own is never replaced.
   knowledge_gate.py status           one line: hook installed? + product commits in the last 7 days with no knowledge
   knowledge_gate.py debt [--days N]  list those commits (sha, date, subject)
   knowledge_gate.py check-msg FILE   the hook body (exit 1 = commit refused)
@@ -25,6 +27,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import paths
@@ -91,22 +94,85 @@ def _hook_path() -> Path:
     return (hooks if hooks.is_absolute() else ROOT / hooks) / "commit-msg"
 
 
-def install() -> int:
-    hook = _hook_path()
-    body = ("#!/bin/sh\n" + HOOK_MARK + " — commit-msg gates: knowledge write-back, then authorship\n"
-            "PY=python; command -v python >/dev/null 2>&1 || PY=python3  # Windows: python; POSIX: python3\n"
-            'ROOT="$(git rev-parse --show-toplevel)"\n'
-            '"$PY" "$ROOT/tools/knowledge_gate.py" check-msg "$1" || exit 1\n'
-            '"$PY" "$ROOT/tools/commit_review.py" check-msg "$1" || exit 1\n')
-    if hook.exists() and HOOK_MARK not in hook.read_text(encoding="utf-8", errors="replace"):
-        print(f"refusing: {hook} exists and is not ours — merge by hand")
-        return 1
+HOOK_HEAD = ("PY=python; command -v python >/dev/null 2>&1 || PY=python3  # Windows: python; POSIX: python3\n"
+             'ROOT="$(git rev-parse --show-toplevel)"\n')
+
+
+def _mutex(*steps: str) -> str:
+    """Hook lines that call tools/commit_mutex.py; a tree without the tool keeps committing.
+
+    `$PPID` is the git process: the lock and the message check belong to it, not to the hook's shell.
+    """
+    lines = "".join(f'  PRODUCER_COMMIT_PID="$PPID" "$PY" "$ROOT/tools/commit_mutex.py" {step}\n' for step in steps)
+    return 'if [ -f "$ROOT/tools/commit_mutex.py" ]; then\n' + lines + "fi\n"
+
+
+def _hook(name: str, why: str, body: str) -> str:
+    return f"#!/bin/sh\n{HOOK_MARK} — {name}: {why}\n" + HOOK_HEAD + body + "exit 0\n"
+
+
+# One commit at a time per git directory: taken before git writes the message, given back after the commit exists.
+MUTEX_HOOKS = {
+    "pre-commit": _hook("pre-commit", "one commit at a time in this git directory", _mutex("acquire || exit 1")),
+    "prepare-commit-msg": _hook("prepare-commit-msg", "the same lock for a merge or cherry-pick, which run no "
+                                "pre-commit", _mutex("acquire || exit 1")),
+    "post-commit": _hook("post-commit", "HEAD carries this commit's own message, then the lock is free",
+                         _mutex("check-head || true", "release || true")),
+    "post-merge": _hook("post-merge", "release the lock a merge took", _mutex("release || true")),
+}
+
+
+def commit_msg_hook_body() -> str:
+    """The `commit-msg` hook: knowledge write-back, authorship, then the shared message file."""
+    return _hook("commit-msg", "knowledge write-back, authorship, message guard",
+                 '"$PY" "$ROOT/tools/knowledge_gate.py" check-msg "$1" || exit 1\n'
+                 '"$PY" "$ROOT/tools/commit_review.py" check-msg "$1" || exit 1\n'
+                 'if [ -f "$ROOT/tools/commit_msg_guard.py" ]; then\n'
+                 '  PRODUCER_COMMIT_PID="$PPID" "$PY" "$ROOT/tools/commit_msg_guard.py" check-msg "$1" || exit 1\n'
+                 "fi\n" + _mutex("expect || true"))
+
+
+def _is_foreign(hook: Path) -> bool:
+    return hook.exists() and HOOK_MARK not in hook.read_text(encoding="utf-8", errors="replace")
+
+
+def _write_hook(hook: Path, body: str) -> None:
+    """Write one hook of ours; other content it replaces is kept under <git dir>/producer-hooks-backup/<time>/."""
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    note = ""
+    old = hook.read_text(encoding="utf-8", errors="replace") if hook.exists() else body
+    if old != body:
+        keep = hook.parent.parent / "producer-hooks-backup" / time.strftime("%Y-%m-%dT%H-%M-%SZ", time.gmtime())
+        keep.mkdir(parents=True, exist_ok=True)
+        (keep / hook.name).write_text(old, encoding="utf-8", newline="\n")
+        note = f" (old one kept in {keep / hook.name})"
     hook.write_text(body, encoding="utf-8", newline="\n")
     try:
         hook.chmod(0o755)
     except OSError:
         pass
-    print(f"installed {hook}")
+    print(f"installed {hook}{note}")
+
+
+def install_mutex_hooks(hooks_dir: Path) -> bool:
+    """All four or none: a hook of the user's own is never replaced, and half a mutex helps nobody."""
+    hooks = {Path(hooks_dir) / name: body for name, body in MUTEX_HOOKS.items()}
+    foreign = [hook.name for hook in hooks if _is_foreign(hook)]
+    if foreign:
+        print(f"commit mutex not installed: your own {', '.join(foreign)} hook stays. The message guard still works.")
+        return False
+    for hook, body in hooks.items():
+        _write_hook(hook, body)
+    return True
+
+
+def install() -> int:
+    hook = _hook_path()
+    if _is_foreign(hook):
+        print(f"refusing: {hook} exists and is not ours — merge by hand")
+        return 1
+    _write_hook(hook, commit_msg_hook_body())
+    install_mutex_hooks(hook.parent)
     return 0
 
 
@@ -127,12 +193,20 @@ def debt(days: int) -> list[str]:
 
 def status() -> int:
     hook = _hook_path()
-    installed = hook.exists() and HOOK_MARK in hook.read_text(encoding="utf-8", errors="replace")
+
+    def has(path: Path, word: str) -> bool:
+        return path.exists() and word in path.read_text(encoding="utf-8", errors="replace")
+
+    installed = has(hook, HOOK_MARK)
+    guard = has(hook, "commit_msg_guard.py")
+    mutex = all(has(hook.parent / name, "commit_mutex.py") for name in MUTEX_HOOKS)
     rows = debt(7)
     print(f"knowledge gate: hook {'installed' if installed else 'MISSING (knowledge_gate.py install)'}"
+          f" · message guard {'installed' if guard else 'MISSING (run install again)'}"
+          f" · commit mutex {'installed' if mutex else 'off (run install; a hook of your own keeps it off)'}"
           f" · product_globs {'off' if not paths.product_globs() else len(paths.product_globs())}"
           f" · 7-day product commits without knowledge: {len(rows)}")
-    return 0 if installed else 1
+    return 0 if installed and guard else 1
 
 
 def main(argv: list[str]) -> int:

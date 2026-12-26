@@ -50,6 +50,7 @@ except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
 
 import disk_guard
+import hooks  # the turn stamps the prompt and stop hooks write
 import scratch_allocator
 import safe_kill
 import tmp_sweep
@@ -70,21 +71,48 @@ def _default_tmp_watch_dir() -> str:
     return tempfile.gettempdir() if _is_windows() else "/tmp"
 
 
-_STATUS_GLYPH = r"[\u00b7\u2022*\u2722-\u273d\u2800-\u28ff\u25d0-\u25d3]"
+_STATUS_GLYPH = r"(?:[\u2800-\u28ff]{1,2}|[\u00b7\u2022*\u2722-\u273d\u25d0-\u25d3])"
 _ESC_INTERRUPT = r"esc(?: to)? interrupt"
 _CTRL_C = r"esc[ \t]*/[ \t]*ctrl[+-]?c"
 _CTRL_C_INTERRUPT = _CTRL_C + r"[ \t]+to[ \t]+interrupt"
 _STATUS_COUNTER = r"[\u00b7\u2022][ \t]*(?:[\u2193\u2191][ \t]*)?[\d.,]+[kKmM]?[ \t]*tokens\b"
 _STATUS_WORD = r"\b(?:computing|working|thinking|generating)\b(?=[ \t]*[(\u2026.:])"
-BUSY_RE = re.compile(rf"^[ \t]*(?:{_STATUS_GLYPH}.*?)?(?:{_ESC_INTERRUPT}|\bworking\b[ \t]*[(\u2026.])", re.I | re.M)
+_STATUS_PHRASE = r"(?-i:[A-Z][A-Za-z0-9_-]*(?:[ \t]+[A-Za-z0-9_-]+){0,2})"
+_STATUS_TERMINATOR = r"(?:[ \t]*\u2026|[ \t]*\.\.\.)"
+_STATUS_PAD = r"[0-9smhdHMS.,:/+%()\u00b7\u2022\u2193\u2191 \t-]{0,60}"
+_STATUS_PAD_WITH_DIGIT = r"[0-9smhdHMS.,:/+%()\u00b7\u2022\u2193\u2191 \t-]{0,60}\d[0-9smhdHMS.,:/+%()\u00b7\u2022\u2193\u2191 \t-]{0,60}"  # a digit somewhere in the pad
+
+
+def _status_row(after_glyph: str, row_start: str) -> str:
+    """The busy shapes of ONE screen row: a status glyph with its own status group, or a marker that opens the row."""
+    return (rf"^[ \t]*(?:{_STATUS_GLYPH}[ \t]*(?:{_STATUS_PHRASE}(?:{_STATUS_TERMINATOR}[ \t]*{_STATUS_PAD}"
+            rf"|[ \t]*\([ \t]*{_STATUS_PAD_WITH_DIGIT}){after_glyph}|{after_glyph})|{row_start})")
+
+
+_BUSY_MARKER = rf"(?:{_ESC_INTERRUPT}|\bworking\b[ \t]*[(\u2026.])"
+BUSY_RE = re.compile(_status_row(_BUSY_MARKER, _BUSY_MARKER), re.I | re.M)
 STEER_RE = re.compile(r"enter to steer", re.I)
 BACKGROUND_WORK_RE = re.compile(r"waiting for \d+ background (?:agent|task|shell)|\u2193 to manage|\b\d+ background (?:agents?|tasks?|shells?)\b", re.I)
+ORDER_SECONDS = 24 * 3600.0        # the order check runs once a day ...
+ORDER_TIMEOUT = 600.0              # ... and is ended when it hangs
+TURN_CLOSE_CAP = 20 * 60.0         # an open turn (prompt hook without a Stop) holds a rotated tab open at most this long
 BACKGROUND_CLOSE_CAP = 3 * 3600.0  # an old seat's background work may hold its tab open at most this long after rotation
+SHELL_CLOSE_CAP = 15 * 60.0
+BACKGROUND_AGENT_RE = re.compile(r"\b\d+ (?:background |local |running )?(?:agents?|tasks?)\b", re.I)
+BACKGROUND_SHELL_RE = re.compile(r"\b\d+ (?:background )?shells?\b", re.I)
 
 
 def _background_work(screen: str) -> bool:
     """True when the bottom of a pane says background work of that session is still running."""
     return bool(BACKGROUND_WORK_RE.search(_tail(screen, 12)))
+
+
+def _only_shells(screen: str) -> bool:
+    """The background work named on this screen is shells and nothing else."""
+    tail = _tail(screen, 12)
+    return bool(BACKGROUND_SHELL_RE.search(tail)) and not BACKGROUND_AGENT_RE.search(tail)
+
+
 PASTED_MARKERS = ("[pasted content", "[pasted text", "[pasted")
 CONNECTION_LOST_RE = re.compile(r"connection lost|connection error|reconnecting", re.I)
 MODEL_SWITCH_RE = re.compile(r"select a model|switch model|model selector|choose a model", re.I)
@@ -92,8 +120,8 @@ MODEL_KEEP_RE = re.compile(r"keep|existing|current|stay|don.t|do not|not now|ski
 OPTION_RE = re.compile(r"^\W*(\d)[.)]\s+(.+)$", re.M)
 FINISHED_RE = re.compile(r"delivery-fallback:|session ended|task complete", re.I)
 WORKING_RE = re.compile(
-    rf"^[ \t]*(?:{_STATUS_GLYPH}.*?(?:{_STATUS_COUNTER}|{_ESC_INTERRUPT}|{_CTRL_C}|{_STATUS_WORD})"
-    rf"|{_ESC_INTERRUPT}|{_CTRL_C_INTERRUPT}|{_STATUS_WORD})", re.I | re.M)
+    _status_row(rf"(?:{_STATUS_COUNTER}|{_ESC_INTERRUPT}|{_CTRL_C}|{_STATUS_WORD})",
+                rf"(?:{_ESC_INTERRUPT}|{_CTRL_C_INTERRUPT}|{_STATUS_WORD})"), re.I | re.M)
 LIMIT_RE = re.compile(r"usage limit|limit reached|limit resets|\b\d+-hour limit\b|"
                       r"weekly limit(?!:\s*\d+% left|\s+left\b)|"
                       r"continuing automatically|(?<!% left · )resets\s+(?:at\s+)?\d{1,2}[:.]?\d{0,2}\s*(?:am|pm)", re.I)
@@ -154,7 +182,17 @@ RC_SETTLE_SECONDS = 10.0           # launch path: wait this long for the status 
 RC_VERIFY_SECONDS = 120.0          # typed but never confirmed this long -> tell the owner, do not type again
 BUSY_NUDGE = "Machine busy ({reasons}) — close finished tabs, do not open new."
 WORKER_QUEUE = "work/agents/registers/WORKER_QUEUE.jsonl"
+
+
+def worker_queue_path(project: Path | None = None) -> Path:
+    r"""The switch is `paths.active_space()`; with it unset this is `project / WORKER_QUEUE`, exactly as before."""
+    root = paths.space_root()
+    if root is not None:
+        return root / "WORKER_QUEUE.jsonl"
+    return (project or paths.PROJECT) / WORKER_QUEUE
 REAP_SECONDS = 60.0         # how often the reaper is spawned (worker.py owns the safety checks)
+GHOST_SEAT_MIN_AGE = 1800.0  # a session opened less than 30 min ago is left alone: the owner may be reading it
+GHOST_SEAT_CLOSE_MAX = 10
 CHILD_WT_REAP_SECONDS = 300.0
 GIT_INDEX_LOCK_STALE_SECONDS = 120.0
 CHILD_WT_ROOT = str(Path("~/orca/workspaces").expanduser() / Path(__file__).resolve().parent.parent.name)
@@ -195,6 +233,7 @@ DEFAULTS = {
     "idle_nudge_minutes": 10.0,
     "worker_idle_minutes": 15.0,
     "seat_max_hours": 3.0,
+    "rotate_on_clock": False,
     "producer_title": "Producer",
     "producer_command": "",
     "bootstrap_prompt": "",
@@ -351,6 +390,25 @@ def _queue_zones(row: dict) -> list[str]:
     return _row_paths(row, "zone")
 
 
+_BRANCH_PRODUCTS: dict[tuple[str, str], tuple[bool, float]] = {}
+BRANCH_PRODUCT_RECHECK = 300.0
+
+
+def _on_a_branch(root: "Path", product: str) -> bool:
+    key, now = (str(root), product), time.monotonic()
+    known = _BRANCH_PRODUCTS.get(key)
+    if known and (known[0] or now - known[1] < BRANCH_PRODUCT_RECHECK):
+        return known[0]
+    try:
+        out = subprocess.run(["git", "-C", str(root), "log", "--branches", "-1", "--format=%h", "--diff-filter=AM", "--", product],
+                             capture_output=True, text=True, timeout=20, check=False)
+        found = out.returncode == 0 and bool(out.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False  # unknown is not delivered, and it is asked again on the next pass
+    _BRANCH_PRODUCTS[key] = (found, now)
+    return found
+
+
 def _queue_block_reason(item: dict, items: list[dict], state: dict, root: "Path | None" = None) -> str:
     after = item.get("after")
     if after and (state.get(str(after)) or {}).get("status") != "closed":
@@ -358,7 +416,7 @@ def _queue_block_reason(item: dict, items: list[dict], state: dict, root: "Path 
     if after and root is not None:
         before = next((row for row in items if str(row.get("id")) == str(after)), {})
         for product in _row_paths(before, "product"):
-            if not (Path(root) / product).exists():
+            if not (Path(root) / product).exists() and not _on_a_branch(Path(root), product):
                 return f"waiting on {after}: its product {product} is missing"
     zones = _queue_zones(item)
     by_id = {str(row["id"]): row for row in items}
@@ -386,6 +444,17 @@ def task_title_key(title: str) -> str:
     if len(units) // 2 > TASK_TITLE_MAX:
         text = units[:2 * (TASK_TITLE_MAX - 3)].decode("utf-16-le", "ignore").rstrip() + "..."
     return text
+
+
+def _adoptable_task(line: str, title: str, queue_state: dict, in_flight: dict[str, str], live_ids: set[str]) -> str:
+    own = str((queue_state.get(line) or {}).get("task") or "")
+    if own and own in live_ids:
+        return own
+    task = in_flight.get(task_title_key(title), "")
+    if task and any(str(rec.get("task") or "") == task for other, rec in queue_state.items()
+                    if other != line and isinstance(rec, dict)):
+        return ""
+    return task
 
 
 def caller_lead(handle: str, ledger: dict, config) -> str:
@@ -864,6 +933,17 @@ def _task_id(payload: object) -> str:
     return str(value or "")
 
 
+_ORCA_ERROR_CODE_RE = re.compile(r"[\"']code[\"']\s*:\s*[\"']([A-Za-z0-9_.-]+)[\"']")
+_ORCA_ERROR_PROSE_RE = re.compile(r"\b[Ee]rror:{1,2}\s*([a-z][a-z0-9]*(?:[_.-][a-z0-9]+)*)\s*:")
+
+
+def _orca_error_code(exc: BaseException) -> str:
+    r"""Orca's own refusal code (`consumer_fenced`, …) from the seam's exception text, or ``""``."""
+    text = str(exc)
+    match = _ORCA_ERROR_PROSE_RE.search(text) or _ORCA_ERROR_CODE_RE.search(text)
+    return match.group(1) if match else ""
+
+
 def _first_handle(value: object) -> str | None:
     if isinstance(value, dict):
         direct = value.get("handle")
@@ -901,8 +981,299 @@ def _confirmed_shell_prompt(title: str, screen: str) -> bool:
     return _tail(screen, 1).rstrip() in (title + "$", title + "#")
 
 
+CODEX_QUEUE_HEADER = "• Queued follow-up inputs"
+
+
+# Claude Code 2.1.354 paints «✽ Galloping… (12m 57s · ↓ 10.1k
+# tokens)» above its composer box and «esc to interrupt» in the footer below it, so BUSY_RE read every working tab as
+# not busy. Both signs count only in their own place, never where a reply can quote them: the footer is below the box, and
+# the spinner row starts in column 0 (a reply is indented or opens with `●`) with only indented rows between it and the box.
+_CLAUDE_SPINNER_RE = re.compile(r"[\u00b7*\u2722-\u273d] [^\W\d_][^\n\u2026]{0,80}\u2026 \((?:\d+[dhms] ?)+(?:\u00b7 .*)?\)")
+_BOX_RULE_RE = re.compile(r"^\s*\u2500{3,}")
+
+
+def _composer_box(rows: list[str]) -> tuple[int, int] | None:
+    """(first row, row after the last) of the composer: between the last two rules, else Claude's last `❯` row."""
+    rules = [index for index, row in enumerate(rows) if _BOX_RULE_RE.match(row)]
+    if len(rules) > 1 and rules[-1] - rules[-2] > 1:
+        top, end = rules[-2] + 1, rules[-1]
+    else:  # no rules: the prompt row and what follows it, down to the status bar
+        prompts = [index for index, row in enumerate(rows) if row.lstrip().startswith("\u276f")]
+        if not prompts:
+            return None
+        top = prompts[-1]
+        end = next((index for index in range(top + 1, len(rows)) if "\u23f5\u23f5" in rows[index]
+                    or "bypass permissions" in rows[index] or "for shortcuts" in rows[index]), len(rows))
+    return (top, end) if rows[top].strip()[:1] in ("\u276f", ">", "!") else None
+
+
+def _claude_working(screen: str) -> bool:
+    """True when a Claude Code screen says, in its footer or on its spinner row, that a turn is running."""
+    rows = [row.rstrip() for row in str(screen or "").splitlines()]
+    box = _composer_box(rows)
+    if box is None:
+        return False
+    if any("esc to interrupt" in [part.strip() for part in row.split("\u00b7")] for row in rows[box[1]:]):
+        return True
+    for row in reversed(rows[:box[0]]):
+        if row and not row[0].isspace() and not _BOX_RULE_RE.match(row):
+            return bool(_CLAUDE_SPINNER_RE.fullmatch(row))
+    return False
+
+
 def _is_busy(screen: str) -> bool:
+    if _claude_working(screen):
+        return True
+    # A wrapped follow-up can push the live spinner out of the last eight rows.
+    # Ignore the queue contents themselves, which can quote status lines.
+    before, header, after = screen.rpartition("\n" + CODEX_QUEUE_HEADER + "\n")
+    if header and "edit last queued message" in after:
+        screen = before
     return bool(BUSY_RE.search(_tail(screen, 8)))
+
+
+PROC_FS_ROOT = Path("/proc")
+CLAUDE_PROJECTS_ROOT = Path.home() / ".claude" / "projects"
+_RESUMED_ID_RE = re.compile(r"[0-9a-f][0-9a-f-]{7,}", re.I)
+_GHOST_OWNER_LINE_RE = re.compile(r"^[>\u203a]\s+\S")
+_GHOST_ASSISTANT_MARKS = ("\u25cf", "\u23fa", "\u273b", "\u2736", "\u23bf", "\u23f5")
+_GHOST_AUTHORED_PREFIXES = (
+    "You are working inside Orca",
+    "Please carry out this task from my Orca coordinator",
+    "You are the Producer",
+    "ROTATE NOW",
+    "[Guardian]",
+    "Read work/agents/orca/START_PROMPT.md",
+    "GUARDIAN LEAD",
+    "continue \u2014 the limit reset",
+)
+_GHOST_NON_PERSON_PREFIXES = _GHOST_AUTHORED_PREFIXES + (
+    "<system-reminder>",
+    "<task-notification>",
+    "<command-name>",
+    "<local-command",
+    "This session is being continued from a previous conversation",
+)
+
+
+def _proc_start_epoch(pid: int, proc_root: Path | str | None = None) -> float | None:
+    """When /proc/<pid> started (epoch seconds), from /proc/<pid>/stat field 22 and /proc/stat btime; None if
+    that cannot be read."""
+    root = Path(proc_root) if proc_root is not None else Path(PROC_FS_ROOT)
+    try:
+        stat_text = (root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        rest = stat_text[stat_text.rfind(")") + 2:].split()
+        start_ticks = int(rest[19])  # field 22: starttime; rest[0] is field 3 (state)
+        btime = None
+        for line in (root / "stat").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("btime "):
+                btime = int(line.split()[1])
+                break
+        if btime is None:
+            return None
+        hz = float(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100.0
+        return btime + start_ticks / hz
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _ghost_process(handle: str, proc_root: Path | str | None = None) -> tuple[dict | None, str]:
+    """Read /proc only: the `claude` process whose environment carries this terminal's ``ORCA_TERMINAL_HANDLE``.
+
+    Returns ``(info, '')`` with ``info = {'pid', 'session', 'startedAt', ...}`` (``session`` is the id after
+    ``--resume``, ``''`` when the process was not resumed) or ``(None, '')`` when no claude process owns the
+    handle. Returns ``(None, reason)`` when /proc cannot be read well enough to be certain (kept, log only).
+    """
+    root = Path(proc_root) if proc_root is not None else Path(PROC_FS_ROOT)
+    marker = f"ORCA_TERMINAL_HANDLE={handle}".encode()
+    try:
+        pids = [name for name in os.listdir(root) if name.isdigit()]
+    except OSError as exc:  # noqa: BLE001 - an unreadable process table is not certainty
+        return None, f"process table unreadable ({type(exc).__name__})"
+    mine: list[dict] = []
+    blind = False
+    for name in pids:
+        pdir = root / name
+        try:
+            comm = (pdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if comm != "claude":
+            continue
+        try:
+            environ = (pdir / "environ").read_bytes()
+        except OSError:
+            blind = True
+            continue
+        if marker not in environ.split(b"\0"):
+            continue
+        try:
+            raw = (pdir / "cmdline").read_bytes()
+        except OSError:
+            return None, "process cmdline unreadable"
+        argv = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+        if not argv or os.path.basename(argv[0]) != "claude":
+            continue
+        session = ""
+        for index, arg in enumerate(argv):
+            if arg == "--resume" and index + 1 < len(argv):
+                cand = argv[index + 1]
+            elif arg.startswith("--resume="):
+                cand = arg.split("=", 1)[1]
+            else:
+                continue
+            if _RESUMED_ID_RE.fullmatch(cand.strip()):
+                session = cand.strip()
+                break
+        try:
+            pid = int(name)
+        except ValueError:
+            continue
+        mine.append({"pid": pid, "session": session, "argv": argv})
+    if not mine:
+        return None, "process environment unreadable" if blind else ""
+    if len(mine) > 1:
+        return None, "more than one claude process carries this terminal's handle"
+    info = mine[0]
+    info["startedAt"] = _proc_start_epoch(info["pid"], root)
+    return info, ""
+
+
+def _ghost_user_text(record: dict) -> str:
+    """The prompt text of a transcript ``user`` record; tool results and image-only records give ''."""
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(block.get("text") or "") for block in content
+                          if isinstance(block, dict) and block.get("type") == "text")
+    return ""
+
+
+def _ghost_record_epoch(value: object) -> float | None:
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.timestamp()
+
+
+def _ghost_authored(text: str) -> bool:
+    """True when the prompt begins with text the Guardian or Orca wrote (a dispatched task, START_PROMPT, ...)."""
+    head = str(text or "").lstrip()
+    return any(head.startswith(prefix) for prefix in _GHOST_AUTHORED_PREFIXES)
+
+
+def _ghost_non_person(text: str) -> bool:
+    """True when a prompt was written by automation (Guardian/Orca), not typed by a person."""
+    head = str(text or "").lstrip()
+    return any(head.startswith(prefix) for prefix in _GHOST_NON_PERSON_PREFIXES)
+
+
+def _ghost_transcript_path(session_id: str, project_posix: str,
+                           projects_root: Path | str | None = None) -> Path | None:
+    if not _RESUMED_ID_RE.fullmatch(str(session_id or "")):
+        return None
+    root = Path(projects_root) if projects_root is not None else Path(CLAUDE_PROJECTS_ROOT)
+    project = re.sub(r"[^A-Za-z0-9]", "-", str(project_posix or ""))
+    return root / project / f"{session_id}.jsonl"
+
+
+def _ghost_session_verdict(session_id: str, started_at: float | None, project_posix: str,
+                           projects_root: Path | str | None = None) -> tuple[bool | None, str]:
+    """Is the resumed session provably ours? True only when its transcript begins with a Guardian/Orca prompt
+    and no message since the tab (process) opened was typed by a person. False = proven not ours; None = not
+    certain (missing/unreadable transcript or unreadable timestamps). Never raises."""
+    path = _ghost_transcript_path(session_id, project_posix, projects_root)
+    if path is None:
+        return None, "session id unreadable"
+    if started_at is None:
+        return None, "process start time unreadable"
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None, "transcript unreadable"
+    first_text: str | None = None
+    person_since_open = False
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or record.get("type") != "user" or record.get("isSidechain"):
+            continue
+        text = _ghost_user_text(record)
+        if not text.strip():
+            continue  # tool results are not prompts
+        if first_text is None:
+            first_text = text
+        ts = _ghost_record_epoch(record.get("timestamp"))
+        if ts is None:
+            return None, "transcript timestamp unreadable"
+        if ts >= started_at and not _ghost_non_person(text):
+            person_since_open = True
+    if first_text is None:
+        return None, "transcript has no prompt"
+    if not _ghost_authored(first_text):
+        return False, "transcript does not begin with a Guardian/Orca prompt"
+    if person_since_open:
+        return False, "a person wrote in the session since the tab opened"
+    return True, ""
+
+
+def _ghost_composer_text(text: str) -> str | None:
+    """Text on Claude's bottom composer line; ``None`` when no composer line is readable (not certain)."""
+    lines = [ln.rstrip() for ln in str(text or "").splitlines()]
+    for line in reversed(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("\u276f"):
+            return stripped[1:].strip()
+    return None
+
+
+def _ghost_owner_message_last(text: str) -> bool:
+    """True when the last message above the composer is the owner's own (a submitted ``>`` line)."""
+    lines = [ln.rstrip() for ln in str(text or "").splitlines()]
+    composer = len(lines)
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].lstrip().startswith("\u276f"):
+            composer = index
+            break
+    for line in reversed([ln for ln in lines[:composer] if ln.strip()]):
+        stripped = line.strip()
+        if _GHOST_OWNER_LINE_RE.match(stripped) or stripped.startswith("\u276f "):
+            return True
+        if stripped.startswith(_GHOST_ASSISTANT_MARKS):
+            return False
+    return False
+
+
+def _codex_prompt_free(screen: str, draft: str) -> bool:
+    # Orca's PTY screen can omit the draft field. Only a visibly empty
+    # composer is safe. A paste in scrollback is not a current draft.
+    tail = _tail(screen, 12)
+    if draft.strip() or "edit last queued message" in tail or _is_busy(screen):
+        return False
+    prompts = [line.strip() for line in tail.splitlines() if line.lstrip().startswith("›")]
+    return bool(prompts and prompts[-1] == "› Ask Codex to do anything"
+                and not _has_pasted(tail.rsplit("›", 1)[-1]))
+
+
+def _turn_started(receipt: object) -> bool:
+    """Only explicit submission stages count, never warning text or 'accepted'."""
+    if isinstance(receipt, list):
+        return any(_turn_started(item) for item in receipt)
+    if not isinstance(receipt, dict):
+        return False
+    stages = receipt.get("stages")
+    return (receipt.get("stage") == "turn_started"
+            or (isinstance(stages, list) and "turn_started" in stages)
+            or any(_turn_started(item) for item in receipt.values() if isinstance(item, (list, dict))))
 
 
 IDLE_KEPT_NAME = "reap-idle-kept.json"
@@ -1308,6 +1679,7 @@ def pool_state_from_usage(rows: object, claude_burn_pct: float = FLEX_CLAUDE_BUR
     state: dict = {"codex": "unknown", "claude": "unknown", "claude_pct": None, "go": {}}
     if not isinstance(rows, list):
         return state
+    codex_spent: list[bool] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -1321,7 +1693,7 @@ def pool_state_from_usage(rows: object, claude_burn_pct: float = FLEX_CLAUDE_BUR
                 continue
             top = max(percents)
             if route == "codex":
-                state["codex"] = "dead" if top >= 100.0 else "alive"
+                codex_spent.append(top >= 100.0)
             else:
                 state["claude_pct"] = top
                 state["claude"] = "burned" if top >= claude_burn_pct else "alive"
@@ -1331,6 +1703,8 @@ def pool_state_from_usage(rows: object, claude_burn_pct: float = FLEX_CLAUDE_BUR
             if status == "duplicate":
                 continue
             state["go"][name] = {"ok": "alive", "limited": "limited", "expired": "expired"}.get(status, "unknown")
+    if codex_spent:
+        state["codex"] = "dead" if all(codex_spent) else "alive"
     return state
 
 
@@ -1497,6 +1871,7 @@ class GuardianConfig:
     idle_nudge_minutes: float = DEFAULTS["idle_nudge_minutes"]
     worker_idle_minutes: float = DEFAULTS["worker_idle_minutes"]
     seat_max_hours: float = DEFAULTS["seat_max_hours"]
+    rotate_on_clock: bool = DEFAULTS["rotate_on_clock"]
     producer_title: str = DEFAULTS["producer_title"]
     producer_command: str = DEFAULTS["producer_command"]
     bootstrap_prompt: str = DEFAULTS["bootstrap_prompt"]
@@ -1527,6 +1902,7 @@ class GuardianConfig:
     sleep_retry_minutes: float = DEFAULTS["sleep_retry_minutes"]
     wake_grace_seconds: float = DEFAULTS["wake_grace_seconds"]
     require_checkpoint: bool = True
+    ghost_seats_close: bool = True
     limits: Limits = field(default_factory=Limits)
     remote_control: RemoteControlConfig = field(default_factory=RemoteControlConfig)
     disk: disk_guard.DiskConfig = field(default_factory=disk_guard.DiskConfig)
@@ -1766,6 +2142,7 @@ def load_config(project: str | os.PathLike | None = None, *, strict: bool = Fals
         idle_nudge_minutes=_as_float(section, "idle_nudge_minutes", DEFAULTS["idle_nudge_minutes"], problems),
         worker_idle_minutes=_as_float(section, "worker_idle_minutes", DEFAULTS["worker_idle_minutes"], problems),
         seat_max_hours=_as_float(section, "seat_max_hours", DEFAULTS["seat_max_hours"], problems),
+        rotate_on_clock=bool(section.get("rotate_on_clock", DEFAULTS["rotate_on_clock"])),
         producer_title=str(section.get("producer_title") or DEFAULTS["producer_title"]),
         producer_command=str(section.get("producer_command") or DEFAULTS["producer_command"]),
         bootstrap_prompt=str(section.get("bootstrap_prompt") or DEFAULTS["bootstrap_prompt"]),
@@ -1798,6 +2175,7 @@ def load_config(project: str | os.PathLike | None = None, *, strict: bool = Fals
         sleep_retry_minutes=_as_float(section, "sleep_retry_minutes", DEFAULTS["sleep_retry_minutes"], problems, 1.0),
         wake_grace_seconds=_as_float(section, "wake_grace_seconds", DEFAULTS["wake_grace_seconds"], problems),
         require_checkpoint=bool(section.get("require_checkpoint", True)),
+        ghost_seats_close=bool(section.get("ghost_seats_close", True)),
         limits=_parse_limits(data.get("limits"), problems),
         remote_control=_parse_remote_control(data.get("remote_control"), problems),
         disk=disk_guard.DiskConfig(
@@ -2325,6 +2703,8 @@ def stale_headless_browsers(rows: list[dict], now: float,
     return [row for row in rows if now - float(row.get("started") or now) >= older_than]
 
 
+LAUNCH_HOLD_FILE = "launch_hold"   # under .runtime/: present = no new Worker launch (owner HOLD); live lanes and their heavy runs go on
+
 def assess_load(limits: Limits, machine: Machine | None, live_workers: int,
                 temp: TempProbe | None = None) -> LoadVerdict:
     """Compare the limits with a reading. An unmeasured signal is a note, never a block (a limit is a brake, not a gate).
@@ -2473,16 +2853,17 @@ def windows_shell_problem(command: str, keys: bool = False, shell_windows: str =
 _VIBE_SIGNATURE_RE = re.compile(r"Mistral Vibe|\(Mistral Hosted\)|zai-glm-|DeepSeek V\d")
 
 
+def _ctx_footer(row: str) -> bool:
+    return ("ctx" in row and bool(re.search(r"\d[\d.,]*[kKmM]?\s*/\d", row) or re.search(r"\d\s?%", row)))
+
+
 def vibe_composer(screen: str) -> bool:
     r"""Recognize the empty Vibe 3 composer even when Orca has no agent identity."""
     lines = [line.strip() for line in _tail(screen, 6).splitlines()]
     vibe_signature = _VIBE_SIGNATURE_RE.search(screen) is not None
     return any(line == ">" and i > 0 and vibe_signature
                and "auto approve" in lines[i - 1].replace("-", " ")
-               and any("ctx" in footer
-                       and (re.search(r"\d[\d.,]*[kKmM]?\s*/\d", footer)
-                            or re.search(r"\d\s?%", footer))
-                       for footer in lines[i + 1:])
+               and any(_ctx_footer(footer) for footer in lines[i + 1:])
                for i, line in enumerate(lines))
 
 
@@ -2493,6 +2874,63 @@ def claude_composer(screen: str) -> bool:
     has_status = any("bypass permissions" in line or "for shortcuts" in line or "⏵⏵" in line
                      for line in lines[-6:])
     return has_prompt and has_status
+
+
+CODEX_TUI_RE = re.compile(r"Ask Codex to do anything|← for agents|Queued follow-up inputs")
+OPENCODE_TUI_RE = re.compile(r"ctrl\+p commands|shift\+tab agents|Build auto ·")
+
+
+def _screen_rows(screen: str, lines: int) -> list[str]:
+    return [row.strip() for row in _tail(screen, lines).splitlines()]
+
+
+def vibe_box(screen: str) -> bool:
+    r"""The empty box is `vibe_composer`; this is the same box under the same chrome (the `auto approve`
+    divider directly above it, a Vibe signature on the screen, a ctx footer below it) once a draft,
+    a steering queue or a paste has put text inside it."""
+    rows = _screen_rows(screen, 6)
+    return any(row.startswith(">") and i > 0 and "auto approve" in rows[i - 1].replace("-", " ")
+               and _VIBE_SIGNATURE_RE.search(screen)
+               and any(_ctx_footer(footer) for footer in rows[i + 1:])
+               for i, row in enumerate(rows))
+
+
+def codex_composer(screen: str) -> bool:
+    """Codex's `›` prompt row together with Codex's own chrome — empty, busy or holding a draft."""
+    return (any(row.startswith("\u203a") for row in _screen_rows(screen, 12))
+            and bool(CODEX_TUI_RE.search(screen)))
+
+
+def opencode_composer(screen: str) -> bool:
+    """OpenCode's `┃` box with its `ctrl+p commands` footer — empty, busy or holding a paste."""
+    return (any(row.startswith("\u2503") for row in _screen_rows(screen, 12))
+            and bool(OPENCODE_TUI_RE.search(screen)))
+
+
+def agent_tui_screen(screen: str) -> bool:
+    """True when the pane provably holds an agent TUI, whether idle, working or with text in its box."""
+    return bool(vibe_composer(screen) or claude_composer(screen) or vibe_box(screen)
+                or codex_composer(screen) or opencode_composer(screen))
+
+
+# Orca 1.4.314 answers without a `draft` field, so
+# the text the owner is typing is read from the screen too: the box between the last two rules of the pane.
+_COMPOSER_PLACEHOLDER_RE = re.compile(r'Try "[^"\n]*"')     # Claude Code's own hint in the empty box of a new session
+
+
+def composer_text(screen: str) -> str:
+    """What stands in the composer box on the screen: Claude Code's `\u276f` row, its `!` shell mode, Vibe's `>` row.
+
+    "" = an empty box, the CLI's placeholder, or no box on the screen (then only Orca's `draft` field can tell)."""
+    rows = str(screen or "").splitlines()
+    place = _composer_box(rows)
+    if place is None:
+        return ""
+    box = [row.strip() for row in rows[place[0]:place[1]]]
+    if box[0][0] != "!":  # an empty shell-mode box is not free either: typed text would run as a command
+        box[0] = box[0][1:]
+    text = "\n".join(box).strip()
+    return "" if _COMPOSER_PLACEHOLDER_RE.fullmatch(text) else text
 
 
 def _status_bar(screen: str) -> str:
@@ -2549,8 +2987,7 @@ class Guardian:
         self.temp_probe = temp_probe
         self.tmp_usage_probe = tmp_usage_probe
         self.tmp_sweep_dir = tmp_sweep_dir
-        self.popen = popen                    # L564: the watcher launch seam (tests pass a fake, never a real spawn)
-        self._watch_alive: bool | None = None  # this tick's reading of the process table; None = not read yet
+        self.popen = popen                    # the launch seam: tests pass a fake, never a real spawn
         self.orca = orca
         self.clock = clock
         self.sleep = sleep
@@ -2576,6 +3013,7 @@ class Guardian:
         self.lead_absent: dict[str, tuple[int, int]] = {}  # lane -> (live lane tabs, unread rows) while its lead is gone
         self.lead_dry: dict[str, dict] = {}
         self.nudged_at: dict[str, float] = {}    # handle -> epoch of last nudge to that tab
+        self.codex_receipts: dict[str, dict[str, str]] = {}
         self.promise_nudged_at: float | None = None
         self.steered_at: dict[str, float] = {}   # handle -> epoch of last queue-release Enter ("Enter to steer")
         self.mailbox_since: tuple[int, float] | None = None  # (cursor, epoch it was first seen lagging the log)
@@ -2583,6 +3021,7 @@ class Guardian:
         self.quote_ignores: dict[str, tuple[str, int]] = {}  # handle -> (screen text, consecutive quote-ignores)
         self.limit_hits: dict[str, int] = {}     # handle -> consecutive ticks showing a limit message
         self._librarian_schedule_checked = 0.0
+        self._ghost_seen: dict[str, tuple[str, int]] = {}
         self._librarian_schedule_process = None
         self.incident_at: dict[str, float] = {}  # incident key -> epoch last logged (rate limit)
         self.consecutive_errors = 0
@@ -2876,7 +3315,8 @@ class Guardian:
         last = _tail(screen, 1).rstrip()
         shell_prompt = last.endswith(("$", "#")) and _shell_title(last[:-1].rstrip())
         return (row.get("writable") is not False and not shell_prompt
-                and bool(row.get("agentIdentity") or claude_composer(screen) or self._vibe_ready(screen)))
+                and bool(row.get("agentIdentity") or agent_tui_screen(screen)
+                         or self._vibe_ready(screen)))
 
     def wait_agent_ready(self, handle: str, seconds: float) -> bool:
         try:
@@ -2898,23 +3338,69 @@ class Guardian:
             return False
         return self.agent_input_available(handle, screen)
 
+    def _codex_producer(self, handle: str | None) -> bool:
+        if not handle or handle != self.producer_handle:
+            return False
+        route = self._route((self.binding or {}).get("route"))
+        return bool(route and (route.agent or route_agent(route.command)) == "codex")
+
     def _composer_free(self, handle: str) -> bool:
         text, draft = self._view(handle, fresh=True)
-        return not draft.strip() and not _has_pasted(text)
+        if self._codex_producer(handle):
+            return _codex_prompt_free(text, draft)
+        return not draft.strip() and not _has_pasted(text) and not composer_text(text)
 
-    def _type(self, handle: str, text: str) -> None:
+    def _type(self, handle: str, text: str, *, menu: bool = False) -> bool:
+        """Paste one line and submit it. False = somebody's text stands in the composer, and nothing was sent.
+
+        The draft is read again right before the paste (a check three Orca calls earlier let a nudge join the
+        owner's half-written message). ``menu``: a key for an open dialog, where the prompt row is the menu cursor."""
         if not self.agent_input_available(handle, self._view(handle, fresh=True)[0]):
             raise orca_cli.OrcaCliError(f"{handle}: agent TUI unavailable before sending input")
+        screen, draft = self._view(handle, fresh=True)
+        if draft.strip() or (not menu and composer_text(screen)):
+            self._action("draft-preserved", handle=handle, detail="text in the composer: nothing typed")
+            return False
         self.orca("terminal", "send", "--terminal", handle, "--text", text, timeout=60)
         self.orca("terminal", "send", "--terminal", handle, "--enter", timeout=60)
         self._view_cache.pop(handle, None)
+        return True
 
-    def _type_checked(self, handle: str, text: str) -> None:
-        r"""`_type`, then make sure the text did not stay in the composer."""
-        self._type(handle, text)
+    def _codex_prompt(self, handle: str, text: str) -> bool:
+        """One atomic prompt. Reobserve an uncertain receipt only by its original ID."""
+        if not self.agent_input_available(handle, self._view(handle, fresh=True)[0]):
+            return False
+        if not self._composer_free(handle):
+            return False
+        pending = self.codex_receipts.setdefault(handle, {})
+        args = ["terminal", "send", "--terminal", handle, "--text", text, "--enter", "--wait-submit", "5"]
+        if text in pending:
+            if not pending[text]:
+                return False  # ambiguous transport, no safe replay ID
+            args.extend(["--retry-request", pending[text]])
+        pending.setdefault(text, "")
+        try:
+            result = _unwrap(self.orca(*args, timeout=60))
+        finally:
+            self._view_cache.pop(handle, None)
+        request = _find_key(result, "requestId") or pending[text]
+        pending[text] = request
+        if _turn_started(result):
+            del pending[text]
+            return True
+        self._incident("codex-submit-unconfirmed", f"{handle} request {request or 'unknown'}: no turn receipt",
+                       now=self.clock(), key="codex-submit-" + handle)
+        return False
+
+    def _type_checked(self, handle: str, text: str) -> bool:
+        """Check Codex Producer receipts. Other TUIs retain their composer and queue checks."""
+        if self._codex_producer(handle):
+            return self._codex_prompt(handle, text)
+        if not self._type(handle, text):
+            return False
         snippet = _alnum(text)[:30]
         if not snippet:
-            return
+            return True
         for _ in range(2):
             self.sleep(2.0)
             screen, draft = self._view(handle, fresh=True)
@@ -2923,15 +3409,16 @@ class Guardian:
                 if not draft.strip() and STEER_RE.search(_tail(screen, 8)):
                     self.orca("terminal", "send", "--terminal", handle, "--enter", timeout=60)
                     self._view_cache.pop(handle, None)
-                return
-            if _is_busy(screen):
+                return True
+            if _is_busy(screen) and not claude_composer(screen):  # Tab queues a line in Codex and submits nothing in Claude
                 self.orca("terminal", "send", "--terminal", handle, "--text", "\t", timeout=60)
             else:
                 self.orca("terminal", "send", "--terminal", handle, "--enter", timeout=60)
             self._view_cache.pop(handle, None)
+        return True
 
     def _release_queue(self, handle: str, screen: str, now: float) -> bool:
-        if not STEER_RE.search(_tail(screen, 8)):
+        if self._codex_producer(handle) or not STEER_RE.search(_tail(screen, 8)):
             return False
         last = self.steered_at.get(handle)
         if last is not None and now - last < 45.0:
@@ -2967,6 +3454,51 @@ class Guardian:
             return lines - cursor
         return sum(1 for _n, row in mine if "ack only]" not in str(row.get("subject") or ""))
 
+    def _order_step(self, now: float) -> None:
+        """Once a day `tools/order_check.py` in a process of its own; what it found is an incident and one line to the Producer."""
+        tool, page = self.project / "tools" / "order_check.py", self.runtime / "order.json"
+        child = getattr(self, "_order_child", None)
+        if child is not None:
+            if child.poll() is None:
+                if now - self._order_started > ORDER_TIMEOUT:
+                    child.kill()
+                return
+            self._order_child = None
+            out = self.runtime / "order.txt"
+            lines = out.read_text(encoding="utf-8", errors="replace").splitlines() if out.is_file() else []
+            found = lines[:-1] if child.returncode == 1 and lines and lines[-1].startswith("order: ") else []
+            if child.returncode not in (0, 1) or (child.returncode == 1 and not found):
+                found = [f"the order check itself failed (exit {child.returncode}): python tools/order_check.py"]
+            _write_json(page, {"at": self._order_started, "found": found, "told": not found})
+            if found:
+                self._incident("order", f"{len(found)} thing(s) out of order, first: {found[0]}", now=now, every=0.0)
+            return
+        last = _read_json(page).get("at")
+        if not tool.is_file() or (isinstance(last, (int, float)) and 0 <= now - last < ORDER_SECONDS):
+            return
+        self.runtime.mkdir(parents=True, exist_ok=True)
+        with open(self.runtime / "order.txt", "wb") as out:
+            self._order_child = self.popen([sys.executable, str(tool)], cwd=self.project, stdout=out,
+                                           stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        self._order_started = now
+
+    def _order_nudge(self, handle: str, now: float) -> bool:
+        """Tell an idle Producer once what the daily order check found."""
+        page = self.runtime / "order.json"
+        state = _read_json(page)
+        found = state.get("found")
+        if state.get("told") is not False or not isinstance(found, list) or not found:
+            return False
+        if not self._can_nudge(handle, now, 300.0) or not self._composer_free(handle):
+            return False
+        if not self._type_checked(handle, f"GUARDIAN ORDER: {len(found)} thing(s) out of order, first: {str(found[0])[:200]} "
+                                          "- run `python tools/order_check.py` and repair or queue each line."):
+            return False
+        _write_json(page, {**state, "told": True})
+        self.nudged_at[handle] = now
+        self._action("order-nudge", handle=handle, detail=str(len(found)))
+        return True
+
     def _promise_nudge(self, handle: str, now: float) -> bool:
         """Ask an idle Producer to sweep its promises when the register says a sweep is due."""
         import producer_selfcheck
@@ -2978,7 +3510,8 @@ class Guardian:
         state_path = self.project / producer_selfcheck.STATE.relative_to(paths.PROJECT)
         if not state_path.is_file() or not producer_selfcheck.due(producer_selfcheck.load(state_path), now):
             return False
-        self._type_checked(handle, producer_selfcheck.NUDGE)
+        if not self._type_checked(handle, producer_selfcheck.NUDGE):
+            return False
         self.nudged_at[handle] = now
         self.promise_nudged_at = now
         self._action("promise-sweep-nudge", handle=handle)
@@ -2998,12 +3531,17 @@ class Guardian:
         if waited < lag or idle_for < lag or not self._can_nudge(handle, now, 300.0) or not self._composer_free(handle):
             return False
         entries = "entry" if backlog == 1 else "entries"
-        self._type_checked(
-            handle,
+        message = (
             f"GUARDIAN: {backlog} actionable mailbox {entries} unhandled for {int(waited // 60)} min (cursor {cursor}, "
             f"log {lines}). Run `python tools/mailbox_cursor.py`, handle each (accept, queue the next task, refill the "
             f"roster), then `python tools/mailbox_cursor.py ack {lines}`. Never block longer than 5 minutes in one wait.")
+        if self._codex_producer(handle):
+            message = (f"GUARDIAN: mailbox pending after cursor {cursor}. Run python tools/mailbox_cursor.py, "
+                       "verify and acknowledge each delivery, refill the queue and checkpoint.")
+        sent = self._type_checked(handle, message)
         self.nudged_at[handle] = now
+        if not sent:
+            return False
         self._action("mailbox-nudge", handle=handle, detail=f"{backlog} unhandled after cursor {cursor} for {int(waited)}s")
         return True
 
@@ -3050,6 +3588,154 @@ class Guardian:
         return {str(rec.get("handle")) for rec in self.state["queue"].values()
                 if rec.get("handle") and rec.get("status") in ("launching", "launched")}
 
+    def _live_dispatch_handles(self) -> set[str] | None:
+        r"""Handles with an active Orca Dispatch (orchestration worker-list --terminal-state active), or None when the list cannot be read."""
+        run = paths.resolve_run()
+        if not run:
+            return None
+        args = ["orchestration", "worker-list", "--run", run, "--terminal-state", "active", "--full"]
+        handles: set[str] = set()
+        cursors: set[str] = set()
+        try:
+            while True:
+                page = _unwrap(self.orca(*args))
+                workers = page.get("workers")
+                if not isinstance(workers, list):
+                    return None
+                for worker in workers:
+                    if not isinstance(worker, dict):
+                        continue
+                    handle = str(worker.get("agentTerminalHandle") or worker.get("terminal") or "")
+                    if handle:
+                        handles.add(handle)
+                page_info = page.get("page") if isinstance(page.get("page"), dict) else {}
+                cursor = str(page_info.get("nextCursor") or page.get("nextCursor") or "")
+                if not cursor:
+                    return handles
+                if cursor in cursors:
+                    return None
+                cursors.add(cursor)
+                args = args[:7] + ["--cursor", cursor]
+        except Exception:  # noqa: BLE001 - unverifiable: never close on a guess
+            return None
+
+    def _ghost_queue_handles(self) -> set[str]:
+        """Handles named by any queue line record (or a tracked queue launch)."""
+        return {str(rec.get("handle")) for rec in self.state["queue"].values() if rec.get("handle")} | self._queue_handles()
+
+    def _is_lead_tab(self, row: dict) -> bool:
+        """A configured lead seat's tab (launch-ledger seat, queue record seat, or the seat's title prefix)."""
+        leads = [lead for lead in getattr(self.config, "leads", None) or [] if getattr(lead, "enabled", True)]
+        if not leads:
+            return False
+        seats = {str(lead.seat) for lead in leads}
+        handle = str(row.get("handle") or "")
+        ledger = self._launch_ledger()
+        if handle in ledger and str(ledger[handle].get("seat") or "") in seats:
+            return True
+        for rec in self.state["queue"].values():
+            if str(rec.get("handle") or "") == handle and str(rec.get("seat") or "") in seats:
+                return True
+        prefixes = {seat.title_prefix for seat in getattr(self.config, "roster", None) or [] if seat.name in seats}
+        title = str(row.get("title") or "").casefold().strip()
+        for prefix in prefixes:
+            prefix = str(prefix).casefold().strip()
+            if prefix and (title == prefix or title.startswith((prefix + " ", prefix + "\u00b7", prefix + " \u00b7"))):
+                return True
+        return False
+
+    def _ghost_uncertain(self, handle: str, why: str, now: float) -> None:
+        """Not certain = never closed, log only (one line per episode)."""
+        self._incident("ghost-seat-kept", f"{handle}: {why} - not closed", now=now,
+                       key=f"ghost-kept:{handle}", every=6 * 3600.0)
+
+    def _close_ghost_seats(self, inventory: list[dict] | None, now: float) -> list[str]:
+        """Close a tab Orca resumed by itself (``claude --resume``), seen on two sweeps in a row.
+
+        ALL must hold: the process is ``claude --resume <id>``, this Guardian did not launch the terminal, it is
+        not the bound Producer, not Blitz/the owner's tab, not a live Dispatch, a lead or a queue line, the last
+        message is not the owner's own and the composer is empty. Two consecutive sweeps with the same incarnation
+        close it (at most ten a sweep) and write one line each. Unreadable inventory = no action; anything
+        unverifiable = kept and logged only.
+        """
+        if not getattr(self.config, "ghost_seats_close", True):
+            self._ghost_seen = {}
+            return []
+        if not isinstance(inventory, list):
+            return []
+        producer = self.producer_handle
+        ledger = self._launch_ledger()
+        queue = self._ghost_queue_handles()
+        retired = set(self.state["retired"])
+        dispatches: set[str] | None = None
+        dispatches_loaded = False
+        seen: dict[str, tuple[str, int]] = {}
+        closed: list[str] = []
+        for row in inventory:
+            if not isinstance(row, dict):
+                continue
+            handle, inc = str(row.get("handle") or ""), str(row.get("incarnationId") or "")
+            if not (handle and inc and row.get("connected")):
+                continue
+            if handle == producer or handle in retired:
+                continue
+            if handle in ledger or handle in queue or self._ignored(row) or self._is_lead_tab(row):
+                continue
+            if not dispatches_loaded:
+                dispatches = self._live_dispatch_handles()
+                dispatches_loaded = True
+            if dispatches is None:
+                self._ghost_uncertain(handle, "live Dispatch list unreadable", now)
+                continue
+            if handle in dispatches:
+                continue
+            agent = str(row.get("agentIdentity") or "").casefold()
+            if agent and agent != "claude":
+                continue
+            try:
+                text, draft = self._view(handle, fresh=True)
+            except Exception:  # noqa: BLE001 - unverifiable: close nothing
+                self._ghost_uncertain(handle, "screen unreadable", now)
+                continue
+            if not str(text or "").strip():
+                self._ghost_uncertain(handle, "screen empty", now)
+                continue
+            composer = _ghost_composer_text(text)
+            if composer is None:
+                self._ghost_uncertain(handle, "composer unreadable", now)
+                continue
+            if _is_busy(text) or str(draft or "").strip() or composer:
+                continue
+            if _ghost_owner_message_last(text):
+                continue
+            proc, why = _ghost_process(handle)
+            if why:
+                self._ghost_uncertain(handle, why, now)
+                continue
+            if not proc or not proc.get("session"):
+                continue  # not a `claude --resume <id>` process: not a ghost
+            if proc.get("startedAt") and time.time() - proc["startedAt"] < GHOST_SEAT_MIN_AGE:
+                continue
+            verdict, why = _ghost_session_verdict(proc["session"], proc.get("startedAt"), self.project_posix)
+            if verdict is not True:
+                self._ghost_uncertain(handle, why or "session not provably ours", now)
+                continue
+            old = self._ghost_seen.get(handle)
+            count = (old[1] + 1) if old and old[0] == inc else 1
+            if count < 2:
+                seen[handle] = (inc, count)
+                continue
+            if len(closed) >= GHOST_SEAT_CLOSE_MAX:
+                seen[handle] = (inc, count)
+                continue
+            if not self._close(handle):
+                self._ghost_uncertain(handle, "close refused", now)
+                continue
+            closed.append(handle)
+            self._action("ghost-seat-closed", handle=handle, detail=str(row.get("title") or ""))
+        self._ghost_seen = seen
+        return closed
+
     def _ignored(self, row: dict) -> bool:
         r"""The owner's own tabs (title token)."""
         if str(row.get("handle")) in self._queue_handles():
@@ -3087,7 +3773,8 @@ class Guardian:
 
     def _prune(self, inventory: list[dict]) -> None:
         live = {str(row.get("handle")) for row in inventory}
-        for table in (self.screens, self.changed_at, self.nudged_at, self.steered_at, self.dialog, self.limit_hits):
+        for table in (self.screens, self.changed_at, self.nudged_at, self.steered_at, self.dialog, self.limit_hits,
+                      self.codex_receipts):
             for handle in [h for h in table if h not in live]:
                 del table[handle]
         retired = [h for h in self.state["retired"] if h in live]
@@ -3119,8 +3806,8 @@ class Guardian:
         return load_keys_env(Path(os.path.expanduser(self.config.keys_file_raw)))
 
     def probe(self, route: Route, now: float, *, force: bool = False) -> bool | None:
-        """Probe a route (cached ``probe_ttl_seconds``). ``None`` = the route declares no probe."""
-        if not route.probe:
+        r"""Probe a route (cached ``probe_ttl_seconds``). ``None`` = no probe ran."""
+        if not route.probe or not route.enabled:
             return None
         cached = self._probe_cache.get(route.name)
         if cached and not force and now - cached[0] < self.config.probe_ttl_seconds:
@@ -3458,6 +4145,8 @@ class Guardian:
                    for h in awake)
 
     def _can_nudge(self, handle: str, now: float, window: float) -> bool:
+        if hooks.owner_wrote_recently(self.runtime, handle, now):
+            return False  # the owner is in this conversation: machine text waits
         last = self.nudged_at.get(handle)
         return last is None or now - last >= window
 
@@ -3710,11 +4399,23 @@ class Guardian:
             self._save_state()
             self._action("bootstrap-unverified", handle=handle, detail="agent TUI unavailable before sending the brief")
             return False
-        self._type(handle, prompt)
         snippet = _alnum(prompt)[:30]
         deadline = self.config.bootstrap_receipt_seconds
         waited = 0.0
         pressed_enter = False
+        if not self._type(handle, prompt):
+            screen, draft = self._view(handle)
+            held = draft + composer_text(screen)
+            if int(binding["bootstrapAttempts"]) < 2 or not (_has_pasted(held) or snippet in _alnum(held)):
+                binding["bootstrapAttempts"] = int(binding["bootstrapAttempts"]) - 1  # not a try: the owner is typing here
+                self._save_state()
+                self._incident("bootstrap-draft", f"{handle}: the brief waits, somebody's text stands in the composer",
+                               now=now, key=f"bootstrap-draft:{handle}", every=1800.0)
+                return False
+            # An earlier paste of this very brief never left the composer: submit it, do not paste a second copy.
+            self.orca("terminal", "send", "--terminal", handle, "--enter", timeout=60)
+            self._view_cache.pop(handle, None)
+            pressed_enter = True
         while True:
             text, draft = self._view(handle, fresh=True)
             if not self.agent_input_available(handle, text):
@@ -3750,6 +4451,9 @@ class Guardian:
         for item in self.state["pendingClose"]:
             handle = str(item.get("handle"))
             if handle not in live:
+                stamp = hooks.turn_stamp_file(self.runtime, handle)
+                if stamp:
+                    stamp.unlink(missing_ok=True)  # the turn stamp goes with the tab
                 continue  # gone: confirmed
             if not binding or not binding.get("bootstrapped"):
                 remaining.append(item)
@@ -3766,16 +4470,29 @@ class Guardian:
             if item.get("needProof") and not self._composer_free(handle):
                 remaining.append(item)
                 continue
-            if _background_work(self._read_screen(handle, fresh=True)):
+            screen = self._read_screen(handle, fresh=True)
+            if _background_work(screen):
                 first = float(item.setdefault("bgDeferredSince", now))
-                if now - first < BACKGROUND_CLOSE_CAP:
+                cap = SHELL_CLOSE_CAP if _only_shells(screen) else BACKGROUND_CLOSE_CAP
+                if now - first < cap:
                     self._incident("close-deferred-background",
                                    f"{handle} left open: the old seat still runs background agents/shells (closing kills them)",
                                    now=now, key=f"closebg:{handle}", every=1800.0)
                     remaining.append(item)
                     continue
                 self._incident("close-background-cap", f"{handle} closed with background work still running after "
-                               f"{int(BACKGROUND_CLOSE_CAP // 3600)} h", now=now, key=f"closebgcap:{handle}")
+                               f"{int(cap // 60)} min", now=now, key=f"closebgcap:{handle}")
+            if hooks.turn_open(self.runtime, handle, now):  # last, right before the close: the owner may have just written
+                first = float(item.setdefault("turnDeferredSince", now))
+                if now - first < TURN_CLOSE_CAP:
+                    self._incident("close-deferred-turn", f"{handle} left open: the old seat is still answering",
+                                   now=now, key=f"closeturn:{handle}", every=1800.0)
+                    remaining.append(item)
+                    continue
+                self._incident("close-turn-cap", f"{handle} closed with its turn still open after "
+                               f"{int(TURN_CLOSE_CAP // 60)} min", now=now, key=f"closeturncap:{handle}")
+            else:
+                item.pop("turnDeferredSince", None)
             if self._close(handle):
                 item["closeSentAt"] = now
                 self._action("rotate-close", handle=handle, detail="successor is up")
@@ -3814,7 +4531,8 @@ class Guardian:
             if draft.strip():
                 continue  # somebody is typing; do not collide with them
             if lost:
-                self._type(handle, "continue")
+                if not self._type(handle, "continue"):
+                    continue
                 self._action("dialog-continue", handle=handle, detail=f"connection lost (try {attempts + 1})")
             else:
                 identity = str(row.get("agentIdentity") or "").casefold()
@@ -3829,7 +4547,8 @@ class Guardian:
                     self._incident("dialog-unrecognised", f"{handle}: model dialog without a recognisable keep option",
                                    now=now, key=f"dialogu:{handle}")
                     continue
-                self._type(handle, choice)
+                if not self._type(handle, choice, menu=True):
+                    continue
                 self._action("dialog-model-switch", handle=handle, detail=f"chose option {choice}")
             state["attempts"], state["at"] = attempts + 1, now
 
@@ -3881,7 +4600,8 @@ class Guardian:
             text = LEAD_WAKE_TEXT.format(lane=lane) if lane else WORKER_WAKE_TEXT
         else:
             text = WAKE_TEXT if kind == "producer" else WORKER_WAKE_TEXT
-        self._type(handle, text)
+        if not self._type(handle, text):
+            return False
         self.state["sleeping"].pop(handle, None)
         self.limit_hits.pop(handle, None)
         self.dialog.pop(handle, None)
@@ -4076,6 +4796,9 @@ class Guardian:
     # ------------------------------------------------------------ nudges
     def _nudge_text(self, seat_status: list[tuple[Seat, int]], idle_workers: list[tuple[str, int]],
                     sleeping: list[str] | None = None, verdict: LoadVerdict | None = None) -> str:
+        if self._codex_producer(self.producer_handle):
+            return ("GUARDIAN: check python tools/mailbox_cursor.py and python tools/guardian.py status and queue. "
+                    "Verify returns, refill short seats from TODO with reserve, respect sleeping seats and machine limits.")
         roster_line = ", ".join(f"{seat.name} {live}/{seat.count}" for seat, live in seat_status if seat.count) or "none"
         base = (
             "GUARDIAN: autonomy ON and you look idle. Check the mailbox, the roster "
@@ -4177,7 +4900,7 @@ class Guardian:
         A line with a blank ``id`` or ``seat`` is ignored, never fatal: the Guardian reads a file the Producer edits.
         """
         try:
-            lines = (self.project / WORKER_QUEUE).read_text(encoding="utf-8").splitlines()
+            lines = worker_queue_path(self.project).read_text(encoding="utf-8").splitlines()
         except OSError:
             return []
         items: list[dict] = []
@@ -4207,13 +4930,42 @@ class Guardian:
                            key=f"producer-handle-drift:{run}:{local}:{coordinator}", every=float("inf"))
         return coordinator or local
 
+    def _task_create(self, run: str, producer: str, title: str, spec: str) -> tuple[str, str]:
+        r"""(task id, Orca's refusal code) for ONE ``task-create``; the id is empty when Orca refused."""
+        try:
+            payload = self.orca("orchestration", "task-create", "--run", run,
+                                "--from", producer,
+                                "--task-title", title, "--spec", spec, "--json")
+        except (orca_cli.OrcaCliError, OSError) as exc:
+            return "", _orca_error_code(exc)
+        return _task_id(payload), ""
+
+    def _selfbind_task_create(self, run: str, producer: str, title: str, spec: str) -> tuple[str, str]:
+        r"""Rebind ``run`` to this seat's Producer handle and retry ``task-create`` ONCE, in the same tick."""
+        handle = producer or str(self.producer_handle or "")
+        if not handle:
+            return "", "consumer_fenced"
+        try:
+            self.orca("orchestration", "run-use", "--id", run, "--from", handle)
+        except (orca_cli.OrcaCliError, OSError) as exc:
+            return "", f"run-use --from {handle} failed: {exc}"
+        return self._task_create(run, handle, title, spec)
+
     def _tasks_in_flight(self, run: str) -> dict[str, str]:
         r"""title -> task id for every task that is not settled yet."""
+        out: dict[str, str] = {}
+        for key, task in self._in_flight_rows(run):
+            out[key] = out.get(key) or task
+        return out
+
+    def _in_flight_rows(self, run: str) -> list[tuple[str, str]]:
+        """(title key, task id) for every unsettled task of the Run, in Orca's order — duplicates of a key kept, so
+        a queue line can find ITS OWN task even when another task shares the 77-char title key."""
         payload = self.orca("orchestration", "task-list", "--run", run, "--json")
         rows = _unwrap(payload).get("tasks")
         if not isinstance(rows, list):
             raise orca_cli.OrcaCliError("Orca task-list is unverifiable; cannot check for existing queue tasks")
-        out: dict[str, str] = {}
+        out: list[tuple[str, str]] = []
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -4222,8 +4974,7 @@ class Guardian:
             title = str(row.get("task_title") or row.get("title") or "").strip()
             task = str(row.get("id") or "")
             if title and task:
-                key = task_title_key(title)   # Orca cuts at 80 chars; the queue title must be cut the same way
-                out[key] = out.get(key) or task
+                out.append((task_title_key(title), task))   # Orca cuts at 80 chars; the queue title is cut the same way
         return out
 
     def _queue_pending(self, seat_name: str) -> list[dict]:
@@ -4353,10 +5104,12 @@ class Guardian:
                    and (self.state["queue"].get(item["id"]) or {}).get("status")
                    not in ("launched", "closed", "failed"))
 
-    def _lead_say(self, handle: str, lane: str, text: str, kind: str, now: float) -> None:
-        self._type_checked(handle, f"GUARDIAN LEAD {lane}: {text}")
+    def _lead_say(self, handle: str, lane: str, text: str, kind: str, now: float) -> bool:
+        if not self._type_checked(handle, f"GUARDIAN LEAD {lane}: {text}"):
+            return False
         self.lead_nudged[f"{lane}:{kind}"] = now
         self._action(f"lead-{kind}", handle=handle, detail=lane)
+        return True
 
     def _lead_off_line(self, lead, others: list[dict], now: float) -> None:
         lane = lead.name
@@ -4370,9 +5123,10 @@ class Guardian:
         screen = self._read_screen(handle)
         if _is_busy(screen) or not self._composer_free(handle):
             return
-        self._lead_say(handle, lane, (
-            "LEADS OFF: stop queueing, rewrite your state page, commit your batch report, send `worker_done` now."),
-            "off", now)
+        if not self._lead_say(handle, lane, (
+                "LEADS OFF: stop queueing, rewrite your state page, commit your batch report, send `worker_done` now."),
+                "off", now):
+            return
         told[lane] = handle
         self._save_state()
 
@@ -4532,14 +5286,14 @@ class Guardian:
         parked = {name: count for name, count in self._parked_lead_rows().items() if name != lane}
         return ", ".join(f"{name} {count} lead rows" for name, count in sorted(parked.items())) or "none"
 
-    def _launch_failures(self, limit: int = 400) -> dict[str, str]:
-        r"""task -> reason for launches that FAILED — the mirror of ``_launch_ledger``, which keeps only ok rows."""
+    def _launch_failures(self, limit: int = 400) -> dict[str, dict]:
+        r"""task -> the FAILED ledger row — the mirror of ``_launch_ledger``, which keeps only ok rows."""
         path = self.runtime / "worker-launches.jsonl"
         try:
             lines = path.read_text(encoding="utf-8").splitlines()[-limit:]
         except OSError:
             return {}
-        failures: dict[str, str] = {}
+        failures: dict[str, dict] = {}
         for line in lines:
             try:
                 row = json.loads(line)
@@ -4547,8 +5301,37 @@ class Guardian:
                 continue
             if not isinstance(row, dict) or row.get("ok") or not row.get("task"):
                 continue
-            failures[str(row["task"])] = str(row.get("reason") or "launch reported FAILED")[:300]
+            failures[str(row["task"])] = row
         return failures
+
+    def _queue_product(self, line_id: str) -> str:
+        for item in self._queue_items():
+            if str(item.get("id")) == str(line_id):
+                return str(item.get("product") or "").strip()
+        return ""
+
+    def _product_commit_time(self, product: str) -> float:
+        """When the last commit touching ``product`` was made (epoch); 0.0 when there is none or git fails."""
+        if not product:
+            return 0.0
+        try:
+            code, out, _err = self.git_runner(self.project, ["log", "-1", "--format=%ct", "--", product])
+        except Exception:  # noqa: BLE001 - a broken git must never stop the queue
+            return 0.0
+        text = (out or "").strip().splitlines()
+        stamp = text[0].strip() if text else ""
+        return float(stamp) if code == 0 and stamp.isdigit() else 0.0
+
+    def _first_launch_moved_on(self, line_id: str, failure: dict) -> tuple[bool, str]:
+        task = str(failure.get("task") or "")
+        if task and task in self._delivered_success_ids():
+            return True, f"task {task} sent worker_done (succeeded)"
+        product = self._queue_product(line_id)
+        stamp = self._product_commit_time(product)
+        started = _epoch(failure.get("at"))
+        if stamp and stamp > started:
+            return True, (f"product {product} was committed at {_iso(stamp)}, after the launch at {_iso(started)}")
+        return False, ""
 
     def _reconcile_queue(self, others: list[dict], now: float) -> None:
         """Guardian-launched lines: pick the handle up from the ledger and mark a line done when its tab is gone."""
@@ -4569,6 +5352,26 @@ class Guardian:
                     rec.pop("lastFailure", None)
                     self._action("queue-adopt-live", handle=existing[2], detail=f"{line_id} task={task}")
                     changed = True
+            if not rec.get("handle") and status in ("launching", "pending") and task in failures:
+                failure = failures[task] or {}
+                first = str(failure.get("handle") or "")
+                dispatched = bool(failure.get("dispatched") or failure.get("dispatch"))
+                if dispatched and first and first in live:
+                    # (a) that tab is still open, and it received this row's brief: it IS this row's Worker.
+                    # Adopt it — a second tab would be a second Worker on one row — and close with the tab.
+                    # The adoption is tried FIRST: it needs no reading of the mailbox or of git.
+                    rec.update(status="launched", handle=first, at=_iso(now))
+                    self._action("launch-adopted-alive", detail=f"{rec.get('seat')} {line_id}: {first}")
+                    changed = True
+                    continue
+                moved, why = self._first_launch_moved_on(line_id, failure)
+                if moved:
+                    # (b) the first Worker finished the work anyway: its own delivered worker_done, or a commit of
+                    # the row's product after the launch. Close the row with that reason; never repeat the work.
+                    rec.update(status="closed", closedAt=_iso(now), lastFailure=why, at=_iso(now))
+                    self._action("launch-closed-by-first", detail=f"{rec.get('seat')} {line_id}: {why}"[:300])
+                    changed = True
+                    continue
             if rec.get("status") == "launching" and not rec.get("handle"):
                 started = _epoch(rec.get("at"))
                 match = next((h for h, row in ledger.items() if task and row.get("task") == task
@@ -4609,11 +5412,12 @@ class Guardian:
                     attempts = int(rec.get("attempts") or 0) + 1
                     exhausted = attempts >= QUEUE_LAUNCH_TRIES
                     rec.update(status="failed" if exhausted else "pending", attempts=attempts,
-                               lastFailure=failures[task], at=_iso(now))
+                               lastFailure=str((failures[task] or {}).get("reason")
+                                               or "launch reported FAILED")[:300], at=_iso(now))
                     if exhausted:
                         self._incident("queue-launch-failed",
-                                       f"{rec.get('seat')} {line_id}: {failures[task]}", now=now,
-                                       key=f"qlaunch:{line_id}", every=3600.0)
+                                       f"{rec.get('seat')} {line_id}: {(failures[task] or {}).get('reason')}",
+                                       now=now, key=f"qlaunch:{line_id}", every=3600.0)
                     changed = True
                 elif now - _epoch(rec.get("at")) >= STALE_LAUNCH_SECONDS:
                     attempts = int(rec.get("attempts") or 0) + 1
@@ -4655,10 +5459,15 @@ class Guardian:
             return f"refused: cpu {cpu.group(1)} %"
         return f"refused: {reason}"[:200]
 
-    def _launch_gate(self, live_workers: int) -> LoadVerdict:
+    def _launch_gate(self, live_workers: int, launch: bool = True) -> LoadVerdict:
         r"""The machine gate read FRESH, right before a launch decision (never the tick's cached reading)."""
         self._verdict = self._machine = None
-        return self.load_verdict(live_workers)
+        verdict = self.load_verdict(live_workers)
+        if launch and (self.runtime / LAUNCH_HOLD_FILE).exists():
+            reason = "owner launch hold (.runtime/launch_hold)"
+            if reason not in verdict.block:
+                verdict.block.append(reason)
+        return verdict
 
     def _refusal_text(self, verdict: LoadVerdict) -> str:
         machine, limits = self._machine, self.config.limits
@@ -4844,6 +5653,10 @@ class Guardian:
         if now - float(maint.get("laneShells") or 0.0) >= REAP_SECONDS:
             maint["laneShells"] = now
             self._close_lane_shells(now)
+        if now - float(maint.get("ghostSeats") or 0.0) >= REAP_SECONDS \
+                and bool(read_autonomy(self.runtime).get("enabled")):
+            maint["ghostSeats"] = now
+            self._step(self._close_ghost_seats, getattr(self, "_last_inventory", None), now)
         if now - float(maint.get("reap") or 0.0) >= REAP_SECONDS and not self._proc_alive(maint.get("reapPid")):
             if self._spawn([sys.executable, str(self.project / "tools" / "worker.py"), "reap", "--apply", "--idle"], "reap", now):
                 maint["reap"] = now
@@ -4974,8 +5787,8 @@ class Guardian:
         return [r["path"] for r in gone]
 
     def _prune_merged_branches(self, now: float) -> list[str]:
-        r"""Only branches whose tip is already in the local master, not checked out, 2 h untouched; origin twins
-        only when origin/master holds their tip. Over the worktree cap is an incident (6 h), never a removal."""
+        r"""Only branches whose tip is already in the local main branch, not checked out, 2 h untouched; origin twins
+        only when the main branch of origin holds their tip. Over the worktree cap is an incident (6 h), never a removal."""
         try:
             done = disk_guard.merged_branches_pass(self.project, self.runtime, now=now, apply=True, remote=True)
         except Exception as exc:  # noqa: BLE001 - a broken pass must never stop the Guardian
@@ -5079,7 +5892,11 @@ class Guardian:
         self._clear_refusal_waits(short)      # an open gate: the reason goes, the row shows its own state again
         self._save_state(required=True)
         producer = self._queue_producer(run, now)
-        in_flight = self._tasks_in_flight(run)
+        in_flight_rows = self._in_flight_rows(run)
+        in_flight: dict[str, str] = {}
+        for key, live_task in in_flight_rows:
+            in_flight[key] = in_flight.get(key) or live_task
+        live_ids = {live_task for _key, live_task in in_flight_rows}
         launched_this_pass = False
         roster = self.config.roster
         if maint.get("nextSeat"):
@@ -5105,6 +5922,9 @@ class Guardian:
                     return
             brief = str(item.get("brief") or "").strip()
             spec = (f"Execute the brief in {brief} exactly as written; do not widen the task. "
+                    f"That path is your own task and nobody else's: never look your task up in "
+                    f"work/agents/registers/WORKER_QUEUE.jsonl, in a .runtime/briefs listing or in an Orca task "
+                    f"list — the rows there are other workers' lanes. "
                     f"Your product: {item.get('product') or 'the files the brief names'}. "
                     f"Prove the work (test/log), send worker_done with the numbers, and stop.") if brief \
                 else str(item.get("spec") or "Execute the task title exactly; prove the work and stop.")
@@ -5115,16 +5935,20 @@ class Guardian:
             if practice:
                 spec += "\n\n" + practice
             title = str(item.get("title") or item["id"])
-            task = in_flight.get(task_title_key(title), "")  # ADOPT a live task instead of minting a duplicate
+            task = _adoptable_task(str(item["id"]), title, self.state["queue"], in_flight, live_ids)
+            adopted = bool(task)  # an adopted task keeps the spec it was created with: the tab must be TYPED its brief
+            code = ""
             if not task:
-                payload = self.orca("orchestration", "task-create", "--run", run,
-                                    "--from", producer,
-                                    "--task-title", title, "--spec", spec, "--json", allow_error=True)
-                task = _task_id(payload)
-            else:
-                payload = {}
+                task, code = self._task_create(run, producer, title, spec)
+                if not task and code == "consumer_fenced":
+                    task, code = self._selfbind_task_create(run, producer, title, spec)
+                    if task:
+                        self._action("queue-selfbind",
+                                     detail=f"{seat.name} {item['id']}: rebound the Run, launched")
             if not task:
-                self._incident("queue-task-create-failed", f"{seat.name} {item['id']}: task-create returned no task id",
+                self._incident("queue-task-create-failed",
+                               f"{seat.name} {item['id']}: task-create returned no task id"
+                               + (f" ({code})" if code else ""),
                                now=now, key=f"qtask:{item['id']}", every=1800.0)
                 continue
             line = str(item["id"])
@@ -5143,6 +5967,15 @@ class Guardian:
                 raise
             argv = [sys.executable, str(self.project / "tools" / "worker.py"), "launch", "--task", task,
                     "--route", seat.name, "--title", f"{seat.title_prefix} · {str(item.get('title') or item['id'])}"[:60]]
+            if adopted and not brief:
+                try:
+                    brief = self._adopted_spec_file(line, title, spec)
+                except OSError:
+                    brief = ""       # still --adopted: the typed brief-less line beats an injected stale spec
+            if brief:
+                argv += ["--brief", brief]
+            if adopted:
+                argv += ["--adopted"]
             argv += ["--wait", str(int(LAUNCH_WAIT_SECONDS))]
             product = str(item.get("product") or "").strip()
             if product:
@@ -5156,6 +5989,18 @@ class Guardian:
                 maint["nextSeat"] = roster[(index + 1) % len(roster)].name
                 self._save_state()
                 self._action("auto-launch", detail=f"{seat.name} {item['id']} task={task}")
+
+    def _adopted_spec_file(self, line: str, title: str, spec: str) -> str:
+        """Write a brief-less adopted row's OWN spec to ``.runtime/adopted_specs/<line>.md``; the repo-relative path."""
+        folder = self.runtime / "adopted_specs"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ((re.sub(r"[^A-Za-z0-9._-]+", "_", line).strip("._") or "line") + ".md")
+        path.write_text(f"# {title}\n\nQueue line {line} (an adopted Orca task: its Task block is NOT your "
+                        f"task; this file is).\n\n{spec}\n", encoding="utf-8")
+        try:
+            return str(path.resolve().relative_to(self.project.resolve()))
+        except ValueError:
+            return str(path)
 
     def _capacity_jobs(self) -> list[dict]:
         jobs = []
@@ -5186,11 +6031,22 @@ class Guardian:
     def _ask_rotate(self, handle: str) -> bool:
         r"""Deliver ROTATE NOW; a refused/untouchable TUI is recorded, never fatal to the rotation state."""
         try:
-            self._type_checked(handle, ROTATE_TEXT)
-            return True
+            return self._type_checked(handle, ROTATE_TEXT)
         except Exception as exc:  # noqa: BLE001 - the ask is durable; delivery is retried or the deadline recovers
             self._action("rotate-ask-failed", handle=handle, detail=f"{type(exc).__name__}: {exc}"[:160])
             return False
+
+    def rotation_due_at(self, started: float) -> float:
+        r"""When the seat's rotation falls due."""
+        period = self.config.seat_max_seconds
+        if not self.config.rotate_on_clock or period <= 0:
+            return started + period
+        offset = time.localtime(started).tm_gmtoff
+        earliest = started + period / 2.0
+        return math.ceil((earliest + offset) / period) * period - offset
+
+    def rotation_due(self, started: float, now: float) -> bool:
+        return now >= self.rotation_due_at(started)
 
     def _rotation_step(self, row: dict, screen: str, now: float) -> bool:
         """Two-phase succession. Returns True when this tick's seat handling is finished."""
@@ -5203,9 +6059,9 @@ class Guardian:
                 and not self._bootstrap_exhausted():
             return False
         if not rotation:
-            if now - started < self.config.seat_max_seconds:
+            if not self.rotation_due(started, now):
                 return False
-            if busy and now - started < self.config.seat_max_seconds + 900.0:
+            if busy and now - self.rotation_due_at(started) < 900.0:
                 return False  # let the turn finish; ask at the first quiet moment (or after 15 min regardless)
             free = self._composer_free(handle)
             self.state["rotation"] = {"phase": "asked", "askedAt": now, "asks": int(free),
@@ -5250,6 +6106,14 @@ class Guardian:
                 self._action("rotation-recovery", handle=handle, detail=why)
                 self._launch(route, "rotation-recovery", now)
             else:
+                # Only rotate a proven handover. Never stall succession on a failed archive.
+                import handover_rotate
+                try:
+                    detail = handover_rotate.auto_rotate(self.project)
+                    if detail:
+                        self._action("handover-rotated", handle=handle, detail=detail)
+                except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                    self._incident("handover-rotate-failed", str(exc), now=now)
                 self._launch(route, "rotation", now, old=row, need_proof_since=asked_at)
             return True
         if now - float(rotation.get("lastAskAt") or asked_at) >= self.config.rotate_ask_minutes * 60.0:
@@ -5442,7 +6306,8 @@ class Guardian:
         return bool(route and route.keys)
 
     def _rc_type(self, handle: str, row: dict, role: str, now: float) -> None:
-        self._type(handle, RC_COMMAND)
+        if not self._type(handle, RC_COMMAND):
+            return  # not typed, not recorded: the next free prompt gets it
         self._rc_record(row, role, "typed", now)
         self._action("remote-control-typed", handle=handle, detail=f"role={role}")
 
@@ -5535,11 +6400,11 @@ class Guardian:
         self._temp = None
         self._disk = None
         self._tmp_usage = None
-        self._watch_alive = None
         self._step(self._temp_step, now)
         self._step(self._disk_step, now)
         self._step(self._tmp_step, now)
         self._step(self._tmp_sweep_step, now)
+        self._step(self._order_step, now)
         self._step(self._maybe_reload, now)
         autonomy = bool(read_autonomy(self.runtime).get("enabled"))
 
@@ -5645,6 +6510,7 @@ class Guardian:
         self._step(self._mailbox_nudge, handle, idle_for, now)
         if producer_idle:
             self._step(self._promise_nudge, handle, now)
+            self._step(self._order_nudge, handle, now)
         want_nudge = producer_idle or busy_stuck or short or idle_workers or verdict.pressure
         nudge_window = self.config.idle_nudge_seconds
         if producer_idle and not (busy_stuck or short or idle_workers or verdict.pressure) \
@@ -5654,8 +6520,11 @@ class Guardian:
             want_nudge = producer_idle
         if want_nudge and (not busy or busy_stuck) and self._composer_free(handle) \
                 and self._can_nudge(handle, now, nudge_window):
-            self._type_checked(handle, self._nudge_text(seat_status, idle_workers, sleeping_workers, verdict))
+            sent = self._type_checked(handle, self._nudge_text(seat_status, idle_workers, sleeping_workers, verdict))
             self.nudged_at[handle] = now
+            if not sent:
+                self._write_heartbeat(True, now)
+                return self.actions[before:]
             detail = []
             if producer_idle:
                 detail.append("idle")
@@ -6007,6 +6876,26 @@ def queue_wait_lines(saved: dict, items: list[dict]) -> list[str]:
 
 
 
+STATUS_STALE_INTERVAL_FACTOR = 10
+STATUS_STALE_FLOOR_SECONDS = 600.0  # ... and never below ten minutes, whatever the interval is
+
+
+def status_stale_after(interval: float) -> float:
+    r"""The floor keeps that same honest number when the interval is small (``MIN_INTERVAL`` is 5 s, where x 10 would
+    be 50 s and every slow tick would shout): a tick's cost does not shrink with the interval. A Guardian that is
+    truly hung stays loud — flagged at 600 s, and 50 % past the yardstick at 900 s."""
+    return max(STATUS_STALE_FLOOR_SECONDS, float(interval) * STATUS_STALE_INTERVAL_FACTOR)
+
+
+def status_stale_why(interval: float) -> str:
+    """The yardstick's provenance for the status line: the factor when it wins, the floor when that wins."""
+    after = status_stale_after(interval)
+    by_factor = float(interval) * STATUS_STALE_INTERVAL_FACTOR
+    if after > by_factor:
+        return f"{STATUS_STALE_INTERVAL_FACTOR} x interval {interval:.0f} s is only {by_factor:.0f} s, so the floor holds"
+    return f"{STATUS_STALE_INTERVAL_FACTOR} x interval {interval:.0f} s"
+
+
 def command_status(args: argparse.Namespace) -> int:
     import worker
 
@@ -6019,13 +6908,29 @@ def command_status(args: argparse.Namespace) -> int:
     guardian = Guardian(config, runtime=runtime)
     saved = guardian.state
     stale = False
+    age = interval = yardstick = None
     if held and heartbeat.get("lastTickEpoch"):
         interval = float(heartbeat.get("intervalSeconds") or config.interval_seconds)
-        stale = time.time() - float(heartbeat["lastTickEpoch"]) > 3 * interval + 30
+        yardstick = status_stale_after(interval)
+        age = time.time() - float(heartbeat["lastTickEpoch"])
+        stale = age > yardstick
     label = "running" if held and not stale else ("STALE — alive but not ticking (hung?)" if held else "stopped")
     print(f"Guardian: {label}" + (f" pid {info.get('pid')}" if held and info.get("pid") else ""))
     if heartbeat.get("lastTick"):
-        print(f"last tick: {heartbeat.get('lastTick')}")
+        line = f"last tick: {heartbeat.get('lastTick')}"
+        if age is not None:
+            line += f" (age {age:.0f} s"
+            if stale:
+                line += f", {age - yardstick:.0f} s past the {yardstick:.0f} s yardstick ({status_stale_why(interval)})"
+            else:
+                line += f", stale after {yardstick:.0f} s ({status_stale_why(interval)})"
+                if age > interval:
+                    line += "; may be a tick in flight, and one tick alone may take minutes"
+            line += ")"
+        print(line)
+    if stale:
+        print(f"  alive pid {info.get('pid') or '?'}, no tick for {age:.0f} s — if it is truly hung: "
+              "python tools/guardian.py stop && python tools/guardian.py start")
     if heartbeat.get("degraded"):
         print(f"DEGRADED: {heartbeat.get('consecutiveErrors')} tick error(s) in a row — {heartbeat.get('lastError')}")
     if heartbeat.get("inventory") == "unverifiable":
@@ -6448,7 +7353,7 @@ def command_queue(args: argparse.Namespace) -> int:
 
 def _command_queue(args: argparse.Namespace) -> int:
     project = paths.PROJECT
-    queue_path = project / WORKER_QUEUE
+    queue_path = worker_queue_path(project)
     config = load_config()
     state = Guardian(config, runtime=runtime_dir(), project=project).state
     launched = state["queue"]

@@ -44,6 +44,8 @@ Orca is execution state, never a backlog. `AGENTS.md` wins over any bootstrap/ha
      autonomy ON it restarts a dead Producer and wakes the seats after a limit reset). Ask → act: no mechanism, on his «да»
      start it and confirm in one line. **Repeat the reminder before he says «ночная вахта» / «work all night» / «автономно»** if it is still
      down, and never start night work without a running Guardian unless he says to go on without.
+   - **A meter never proves that a pool is empty.** `python tools/usage.py` can be late or wrong; only a refusal from the model
+     itself ends a pool. Which seats and limits are set: `python tools/seats.py`.
 3. **Mailbox** (§3): the drainer is alive and bound to this Run; read the actionable log from the cursor.
 4. **Replacement Producer:** bind the existing Run (`orca orchestration run-use --id <run> --json`, then `run-show`,
    `task-list --run <run>`, `check --run <run> --peek`) — never recreate a Run, Task, Dispatch or Delivery — then **resume the
@@ -136,7 +138,8 @@ applicable owner once:
 
 - work → `TODO.md` · undecided finding / owner ruling → `OPEN.md` · manual check → `work/ЧЕКЛИСТ.md` (+ a retest item for a
   fix) · current truth → HANDOVER `# NOW` + the matching `work/systems/` page · evidence → the report under
-  `work/agents/reports/` · history → `work/agents/WORKLOG.md` · report row → `REPORTS.md`.
+  `work/agents/reports/` · history → `work/agents/WORKLOG.md` (only if it does not fit into the commit),
+  named on the area's page, else a `REPORTS.md` row · finished branch → `python tools/join_inputs.py add`.
 - 🔴 **Roadmap gate** — an acceptance that moves a stage rewrites `work/ROADMAP.md` (status, %, in work, blockers) in the same turn.
 - 🔴 **Systems gate** — an accepted Delivery that changes a part of the product updates its `work/systems/<page>.md` in the same
   acceptance (in his language, rewritten in place). A requested analysis also gets its verdict said in chat right then.

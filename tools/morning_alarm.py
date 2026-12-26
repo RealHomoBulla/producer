@@ -21,15 +21,26 @@ TEXT = ("MORNING REPORT DUE — write the owner a short report in their language
 RETRY_WAIT = 5.0
 
 
+def sent_ok(payload) -> bool:
+    """Whether a `terminal send` reached the pane: an answer that says ``accepted: false`` is a refusal."""
+    if payload is None:
+        return False
+    if not isinstance(payload, dict):
+        return True
+    result = payload.get("result")
+    send = result.get("send") if isinstance(result, dict) else None
+    return not (isinstance(send, dict) and send.get("accepted") is False)
+
+
 def deliver(handle: str, text: str, send=None, pause=None) -> tuple[bool, str]:
     send = producer._orca if send is None else send
     pause = time.sleep if pause is None else pause
     for attempt in (1, 2):
-        if send("terminal", "send", "--terminal", handle, "--text", text, "--enter") is not None:
+        if sent_ok(send("terminal", "send", "--terminal", handle, "--text", text, "--enter", "--json")):
             return True, f"attempt {attempt}"
         if attempt == 1:
             pause(RETRY_WAIT)
-    return False, "terminal send returned nothing twice"
+    return False, "terminal send refused twice"
 
 
 def main() -> int:
